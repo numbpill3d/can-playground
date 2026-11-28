@@ -4,6 +4,8 @@
   "identifier": "com.canframe.playground",
   "version": "0.1.0",
   "build": {
+    "beforeDevCommand": "python3 -m http.server 1420 --directory src",
+    "devUrl": "http://localhost:1420",
     "frontendDist": "./src"
   },
   "bundle": {
