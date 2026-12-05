@@ -1,0 +1,47 @@
+VERSION ""
+
+NS_ :
+
+BS_:
+
+BU_: BENCH_ECU
+
+BO_ 201 EngineData: 8 BENCH_ECU
+ SG_ EngineRPM : 0|16@1+ (0.25,0) [0|16383.75] "rpm" Vector__XXX
+ SG_ CoolantTemp : 16|8@1+ (1,-40) [-40|215] "degC" Vector__XXX
+ SG_ ThrottlePos : 24|8@1+ (0.4,0) [0|100] "%" Vector__XXX
+ SG_ RollingCounter : 48|4@1+ (1,0) [0|15] "" Vector__XXX
+ SG_ Checksum : 56|8@1+ (1,0) [0|255] "" Vector__XXX
+
+BO_ 501 VehicleSpeed: 8 BENCH_ECU
+ SG_ Speed : 7|16@0+ (0.01,0) [0|655.35] "km/h" Vector__XXX
+ SG_ BrakePressed : 16|1@1+ (1,0) [0|1] "" Vector__XXX
+ SG_ Gear : 20|3@1+ (1,0) [0|7] "" Vector__XXX
+
+BO_ 672 BodyStatus: 8 BENCH_ECU
+ SG_ DoorFL : 0|1@1+ (1,0) [0|1] "" Vector__XXX
+ SG_ DoorFR : 1|1@1+ (1,0) [0|1] "" Vector__XXX
+ SG_ DoorRL : 2|1@1+ (1,0) [0|1] "" Vector__XXX
+ SG_ DoorRR : 3|1@1+ (1,0) [0|1] "" Vector__XXX
+ SG_ BlinkerLeft : 4|1@1+ (1,0) [0|1] "" Vector__XXX
+ SG_ BlinkerRight : 5|1@1+ (1,0) [0|1] "" Vector__XXX
+ SG_ Headlights : 6|1@1+ (1,0) [0|1] "" Vector__XXX
+
+BO_ 1000 Heartbeat: 8 BENCH_ECU
+ SG_ NodeId : 0|8@1+ (1,0) [0|255] "" Vector__XXX
+ SG_ SwVersion : 8|16@1+ (1,0) [0|65535] "" Vector__XXX
+
+BO_ 1264 ImuData: 8 BENCH_ECU
+ SG_ LatAccel : 0|16@1- (0.001,0) [-32.768|32.767] "g" Vector__XXX
+ SG_ LongAccel : 16|16@1- (0.001,0) [-32.768|32.767] "g" Vector__XXX
+ SG_ YawRate : 39|16@0- (0.01,0) [-327.68|327.67] "deg/s" Vector__XXX
+
+BO_ 2566844672 WheelSpeedJ: 8 BENCH_ECU
+ SG_ WheelBasedSpeed : 8|16@1+ (0.00390625,0) [0|255.996] "km/h" Vector__XXX
+
+BO_ 1696 BatteryDiag: 8 BENCH_ECU
+ SG_ DiagPage M : 0|8@1+ (1,0) [0|255] "" Vector__XXX
+ SG_ BatteryVoltage m1 : 8|16@1+ (0.01,0) [0|655.35] "V" Vector__XXX
+ SG_ AmbientTemp m2 : 8|8@1+ (1,-40) [-40|215] "degC" Vector__XXX
+
+CM_ "SYNTHETIC bench network for CAN Frame Playground demos. Not a real vehicle.";

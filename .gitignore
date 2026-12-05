@@ -23,8 +23,6 @@ src-tauri/tauri-bundle/
 
 # Build artifacts
 gen/
-Cargo.lock
-package-lock.json
 
 # Logs
 *.log
@@ -32,3 +30,10 @@ package-lock.json
 # Runtime data
 tmp/
 temp/
+# demo data that generate_demo.py / make_session.mjs regenerate
+examples/demo/ground_truth.csv
+examples/demo/*.asc
+examples/demo/*.trc
+examples/demo/stress.log
+examples/demo/*.session.json
+!examples/demo/bench_drive.log

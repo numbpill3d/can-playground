@@ -1,11 +1,12 @@
 {
   "name": "can-frame-playground",
   "private": true,
-  "version": "0.1.0",
+  "version": "0.2.0",
   "type": "module",
   "scripts": {
     "test": "node --test",
-    "tauri": "tauri"
+    "tauri": "tauri",
+    "crosscheck": "node tests/crosscheck-cantools.mjs"
   },
   "devDependencies": {
     "@tauri-apps/cli": "^2.0.0"

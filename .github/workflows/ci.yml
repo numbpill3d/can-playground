@@ -1,0 +1,50 @@
+name: CI
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: JS tests (parsers, DBC decoding, escaping, capture events, demo ground truth)
+        run: npm test
+
+      - name: Cross-check the DBC decoder against cantools
+        run: |
+          python3 -m pip install --user cantools
+          npm run crosscheck
+
+      - name: Tauri capabilities are wired up (live capture needs event permissions)
+        run: test -f capabilities/default.json
+
+      - name: System dependencies for Tauri
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Rust tests (capture pump, interface validation, event format)
+        run: cargo test --locked
+
+      - name: Compile (release profile, embedded frontend as in shipped builds)
+        run: cargo build --release --locked --features tauri/custom-protocol
+
+      - name: Build registered the capabilities
+        run: grep -q '"core:default"' gen/schemas/capabilities.json

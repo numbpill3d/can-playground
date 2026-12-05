@@ -1,6 +1,6 @@
 [package]
 name = "can-frame-playground"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 
 [build-dependencies]
@@ -13,3 +13,6 @@ serde = { version = "1", features = ["derive"] }
 [[bin]]
 name = "can-frame-playground"
 path = "src-tauri/src/main.rs"
+
+[dev-dependencies]
+serde_json = "1"

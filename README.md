@@ -1,6 +1,10 @@
 # CAN Frame Playground
 
-A desktop CAN bus analysis tool built with Tauri. Parse, visualize, and reverse-engineer CAN logs — or capture live from a SocketCAN interface. All processing is local, nothing leaves your machine.
+A desktop CAN bus analysis tool built with Tauri. Parse, visualize, and reverse-engineer CAN logs, or capture live from a SocketCAN interface. All processing is local and the app makes no network requests (chart libraries are bundled since v0.2.0; v0.1.0 loaded them from a CDN).
+
+It is deliberately **passive**: it reads logs and listens on an interface, and it has no code path that transmits frames.
+
+> Want to try it without a car or CAN hardware? `examples/demo/` has a synthetic 90-second bench drive with a matching DBC. See [Try it in 2 minutes](#try-it-in-2-minutes).
 
 <img width="1204" height="800" alt="canplkayround3" src="https://github.com/user-attachments/assets/a91d967a-691b-4b14-bd5d-86bc34e4749c" />
 
@@ -9,25 +13,35 @@ A desktop CAN bus analysis tool built with Tauri. Parse, visualize, and reverse-
 
 ## Install (Linux)
 
-Pre-built binaries are available on the [releases page](https://github.com/numbpill3d/can-playground/releases).
+Pre-built x86_64 binaries are on the [releases page](https://github.com/numbpill3d/can-playground/releases). Each release lists SHA-256 checksums in `SHA256SUMS.txt`.
 
-**.deb** — Debian / Ubuntu / Mint / Kali:
+**.deb**: Debian / Ubuntu / Mint / Kali
 ```bash
-sudo dpkg -i "CAN Frame Playground_0.1.0_amd64.deb"
+sudo apt install ./CAN.Frame.Playground_0.2.0_amd64.deb
 ```
 
-**.rpm** — Fedora / RHEL / openSUSE:
+**.rpm**: Fedora / RHEL / openSUSE
 ```bash
-sudo rpm -i "CAN Frame Playground-0.1.0-1.x86_64.rpm"
+sudo rpm -i CAN.Frame.Playground-0.2.0-1.x86_64.rpm
 ```
 
-**.AppImage** — any Linux distro, no install needed:
+**.AppImage**: any Linux distro, no install needed
 ```bash
-chmod +x "CAN Frame Playground_0.1.0_amd64.AppImage"
-./"CAN Frame Playground_0.1.0_amd64.AppImage"
+chmod +x CAN.Frame.Playground_0.2.0_amd64.AppImage
+./CAN.Frame.Playground_0.2.0_amd64.AppImage
 ```
 
-> **Note:** live capture requires `candump` — install via `sudo apt install can-utils`. Windows and macOS can build from source but live capture is Linux-only.
+> **Live capture** needs `candump` from can-utils: `sudo apt install can-utils` (Debian/Ubuntu), `sudo dnf install can-utils` (Fedora), or the AUR package `can-utils-git` (Arch).
+>
+> **Platforms:** only Linux is built and tested. Windows and macOS builds have not been tested, and live capture is Linux-only (SocketCAN).
+
+## Try it in 2 minutes
+
+1. Open the app and click **Open File** → `examples/demo/bench_drive.log`
+2. Select ID `2A0` → **Bit Map** tab: two bits toggle (a door and a turn signal)
+3. **Import DBC** → `examples/demo/bench_drive.dbc`, select `1F5` → **Delta Graph** → *Decoded Signals*: vehicle speed 0 → 60 → 0 km/h
+
+The demo data is synthetic: a made-up bench network, not a real vehicle. See [`examples/demo/README.md`](examples/demo/README.md).
 
 ---
 
@@ -35,25 +49,26 @@ chmod +x "CAN Frame Playground_0.1.0_amd64.AppImage"
 
 ### Analysis Views
 - **Hex Dump** — frame-by-frame byte table with delta/baseline change highlighting, signal overlay coloring, per-cell tooltips (hex, dec, bin, delta), virtual scroll for smooth handling of 100k+ frame logs, and keyboard arrow-key frame navigation
-- **Delta Graph** — Chart.js line plot with scroll-wheel zoom and drag-pan; modes: byte values, decoded signals, message rate (inter-frame interval); toggle delta mode, hide static bytes; **Compare IDs** overlays multiple CAN IDs on the same graph
+- **Delta Graph** — Chart.js line plot on a real time axis with scroll-wheel zoom and drag-pan; modes: byte values, decoded signals, message rate (inter-frame interval); toggle delta mode, hide static bytes; **Compare IDs** overlays multiple CAN IDs on the same graph; long captures are downsampled for drawing (per-bucket min/max, so spikes are kept)
 - **Bit Map** — canvas-rendered bit-level timeline across all frames; static bits are muted, toggling bits are colored per byte; styled hover tooltip shows frame, byte, bit, value, and toggle status; auto-subsamples large logs
 - **Stats** — per-byte table: min, max, mean, stdev, unique value count, change rate, inline range bar; timing section: avg rate (Hz), min/max/avg interval, total span
-- **Annotations** — define signals with start bit, length, byte order (Intel LE / Motorola BE), type, scale, offset, unit; decoded value from latest frame shown live; delete per signal
+- **Annotations** — define signals with start bit, length, byte order (Intel LE / Motorola BE), type, scale, offset, unit; decoded value from latest frame shown live; delete per signal. Start bits follow the DBC convention: Intel = LSB position, Motorola = MSB position (sawtooth numbering)
 
 ### Input & Import
-- **candump format**: `(1720000000.123456) can0 123#AABBCCDDEEFF0011`
+- **candump `-L` format**: `(1720000000.123456) can0 123#AABBCCDDEEFF0011`, including 29-bit IDs and CAN FD (`##`) lines; remote frames (`#R`) are skipped
 - **Simple format**: `123#AABBCCDDEEFF0011` (sequential synthetic timestamps assigned automatically)
-- **Vector .asc**: `0.000000  1  123  Rx  d 8 AA BB CC DD EE FF 00 11`
+- **Vector .asc**: `0.000000  1  123  Rx  d 8 AA BB CC DD EE FF 00 11` (extended IDs with the `x` suffix are supported)
 - **PCAN .trc**: `1)  0.0000 Rx  0123  8  AA BB CC DD EE FF 00 11` (v1.1 and v2.x)
 - **Open File** — load any log file via button or drag-and-drop onto the textarea
-- **DBC import** — import `.dbc` files to auto-annotate all matching IDs (Intel and Motorola byte order)
+- **DBC import** — import `.dbc` files to auto-annotate all matching IDs: Intel and Motorola byte order, signed/unsigned, factor/offset, 29-bit IDs, and simple multiplexing (`M` / `mN`). Not yet supported: value tables (`VAL_`), float signals (`SIG_VALTYPE_`), extended multiplexing, signals wider than 53 bits. The decoder agrees with [cantools](https://github.com/cantools/cantools) on every signal value in the demo dataset; CI runs that cross-check (`npm run crosscheck`)
 - **Import Signals** — import a previously exported signals JSON to restore annotations without a full session
 
 ### Live Capture
-- Connect to any SocketCAN interface (`can0`, `vcan0`, `any`, etc.)
-- Frames stream in real-time, sidebar and views update live
-- Requires `candump` to be installed (standard in `can-utils` on Linux)
-- Automatically detects available CAN interfaces
+- Pick a detected SocketCAN interface (`can0`, `vcan0`, …) or `any`
+- Frames reach the UI in batches every ~50 ms. The sidebar, hex dump and stats refresh about 10× per second and the graph about once per second; Bit Map and Annotations update when you switch to them or select an ID
+- The interface list is re-read each time you open the dropdown, so a `vcan0` created after launch shows up
+- Runs `candump -L <iface>` (from `can-utils`); candump errors such as a missing interface are shown in the status bar
+- Listen-only: nothing is transmitted
 
 ### Hex Dump Tools
 - **Frame filter** — filter displayed rows by byte conditions: `B0>0x80`, `B2==0xFF`, `B1!=0x00`, space-separated or `&&`
@@ -70,14 +85,15 @@ chmod +x "CAN Frame Playground_0.1.0_amd64.AppImage"
 ### General
 - **ID Labels** — assign human-readable names to CAN IDs in the sidebar (persist in sessions)
 - Dark / light mode toggle
-- No network requests, no telemetry
+- No network requests, no telemetry (since v0.2.0, see above)
 
 ---
 
 ## Prerequisites (building from source)
 
 - **Rust** — install via [rustup](https://rustup.rs/)
-- **Node.js** (18+)
+- **Node.js** (18+; also runs the test suite)
+- **Python 3** — `npm run tauri dev` serves the frontend with `python3 -m http.server`, and the demo data generator is a Python script
 - **Linux**: `sudo apt install libwebkit2gtk-4.1-dev` (or distro equivalent)
 - **Windows**: WebView2 runtime (auto-installed on Win11, download for Win10)
 - **macOS**: no additional dependencies
@@ -96,6 +112,13 @@ npm run tauri dev
 
 # production build
 npm run tauri build
+
+# tests (parsers, DBC decoding, escaping, live-capture events, demo ground truth)
+npm test
+cargo test
+
+# optional: compare the decoder with cantools (pip install cantools)
+npm run crosscheck
 ```
 
 Binaries land in `target/release/bundle/`.
@@ -111,11 +134,15 @@ can-playground/
 ├── src/                    # frontend (HTML/CSS/JS)
 │   ├── index.html
 │   ├── script.js
-│   └── styles.css
+│   ├── styles.css
+│   └── vendor/             # bundled Chart.js, Hammer.js, zoom plugin (see vendor/README.md)
+├── examples/demo/          # synthetic dataset, generator, DBC, vcan replay script
+├── tests/                  # node --test suites
+├── docs/                   # audit reports
+├── capabilities/
+│   └── default.json        # Tauri permissions (must sit next to Cargo.toml to be loaded)
 ├── src-tauri/              # rust backend
-│   ├── src/main.rs         # live capture commands
-│   ├── capabilities/
-│   │   └── default.json
+│   ├── src/main.rs         # live capture commands (+ unit tests)
 │   └── icons/
 ├── tauri.conf.json
 ├── Cargo.toml
@@ -146,9 +173,16 @@ double-click any ID label in the sidebar to give it a human-readable name (e.g. 
 3. switch to **Annotations** to review, or see the overlays immediately in **Hex Dump**
 
 ### Live capture
-1. enter a SocketCAN interface name (e.g. `can0`, `any`) in the capture input in the header — or click the interface dropdown to pick a detected one
+1. pick an interface from the dropdown in the header. Only interfaces that exist (plus `any`) are listed; bring yours up first
 2. click **Start Capture** — frames stream in and the UI updates live
 3. click **Stop Capture** when done
+
+To try it without hardware, replay the demo log onto a virtual interface:
+```bash
+sudo modprobe vcan && sudo ip link add dev vcan0 type vcan && sudo ip link set up vcan0
+examples/demo/replay.sh        # loops the synthetic log onto vcan0 in real time
+```
+Clear the loaded log before capturing, and import a DBC after live frames have arrived (it attaches only to IDs already seen).
 
 ### Filtering frames
 in the **Hex Dump** tab, type conditions in the filter bar:
@@ -174,20 +208,24 @@ right-click any row in the hex dump for copy options.
 
 ## Troubleshooting
 
-**app gets stuck on startup / blank window**
-- make sure `tauri.conf.json` has no `devUrl` field under `build` — it should only have `frontendDist: "./src"`. if a `devUrl` is present, tauri will wait for a dev server that never starts.
+**blank window from a binary built with plain `cargo build`**
+- `cargo build` alone produces a binary that loads the dev server (`localhost:1420`). Build with `npm run tauri build` (or `npx tauri build --no-bundle` for just the binary), which embeds the frontend.
+
+**blank window with `npm run tauri dev`**
+- dev mode serves `src/` with `python3 -m http.server 1420`; make sure `python3` is installed and port 1420 is free. Release builds don't need it.
 
 **build fails on linux**
 - install webkit2gtk: `sudo apt install libwebkit2gtk-4.1-dev`
 - run `cargo tauri info` for a full dependency report
 
 **live capture fails**
-- ensure `candump` is installed: `sudo apt install can-utils`
+- ensure `candump` is installed (see Install above); the status bar shows candump's own error message if it fails
 - ensure the interface is up: `sudo ip link set can0 up type can bitrate 500000`
 - for virtual testing: `sudo modprobe vcan && sudo ip link add dev vcan0 type vcan && sudo ip link set vcan0 up`
 
 **DBC signals decode incorrectly**
-- double-check byte order (Intel vs Motorola) and start bit convention — different tools use different numbering schemes
+- v0.1.0 decoded Motorola (big-endian) signals incorrectly; upgrade to v0.2.0
+- for manual annotations, use DBC start-bit numbering (Intel: LSB, Motorola: MSB in sawtooth order)
 
 ---
 

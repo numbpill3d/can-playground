@@ -1,0 +1,89 @@
+name: Release
+
+# Builds Linux bundles on an older Ubuntu (glibc 2.35) so the .deb/.rpm/AppImage
+# run on most current distros, then attaches them to a DRAFT release with
+# SHA-256 checksums. A maintainer reviews the draft and publishes it by hand.
+on:
+  push:
+    tags: ["v*"]
+
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    permissions:
+      contents: read          # no write token is present while third-party code builds
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Tag matches app version and has changelog notes
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          version="$(node -p "require('./tauri.conf.json').version")"
+          [ "$TAG" = "v$version" ] || { echo "tag $TAG != tauri.conf.json version v$version"; exit 1; }
+          grep -q "^version = \"$version\"" Cargo.toml || { echo "Cargo.toml version mismatch"; exit 1; }
+          awk -v tag="$TAG" '/^## / { p = ($2 == tag) } p' CHANGELOG.md > notes.md
+          [ -s notes.md ] || { echo "no '## $TAG' section in CHANGELOG.md"; exit 1; }
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: System dependencies for Tauri
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev patchelf
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Tests
+        run: |
+          npm test
+          cargo test --locked
+
+      - name: Build bundles
+        env:
+          APPIMAGE_EXTRACT_AND_RUN: "1"
+        run: |
+          npm ci
+          npx tauri build --bundles deb,rpm,appimage
+          grep -q '"core:default"' gen/schemas/capabilities.json
+
+      - name: Collect artifacts and checksums
+        run: |
+          mkdir dist-release
+          find target/release/bundle \( -name '*.deb' -o -name '*.rpm' -o -name '*.AppImage' \) -print0 |
+            while IFS= read -r -d '' f; do cp "$f" "dist-release/$(basename "$f" | tr ' ' '.')"; done
+          [ "$(ls dist-release | wc -l)" -eq 3 ] || { ls -la dist-release; exit 1; }
+          cd dist-release
+          sha256sum * > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+          cp ../notes.md .
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release
+          path: dist-release/
+
+  draft:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write         # only this small job, which runs no project code, can write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: release
+          path: dist-release
+
+      - name: Create draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+          REPO: ${{ github.repository }}
+        run: |
+          cd dist-release
+          mv notes.md ../notes.md
+          gh release create "$TAG" * --repo "$REPO" --draft --title "$TAG" --notes-file ../notes.md

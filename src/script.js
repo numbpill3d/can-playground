@@ -16,6 +16,8 @@ let captureRunning = false;
 let captureUnlisten = null;
 let captureStoppedUnlisten = null;
 let liveUpdateTimer = null;
+let captureGeneration = null;
+let framesFromText = true;        // false once live frames were added: textarea no longer matches     // set from start_capture; events from older captures are ignored
 
 // virtual scroll state
 let vs = null;       // { frames, allFrames, origIdxs, t0, maxLen, hlType, baseFrame, coverage }
@@ -33,6 +35,67 @@ function getColor(i, a = 1) {
     return `rgba(${r},${g},${b},${a})`;
 }
 function getColorTuple(i) { return COLOR_PALETTE[i % COLOR_PALETTE.length]; }
+
+// Everything that comes from a file (DBC, session, signal import) or the user
+// must be escaped before it reaches innerHTML. With withGlobalTauri enabled an
+// injected script could otherwise call backend commands.
+function escapeHtml(v) {
+    return String(v ?? '').replace(/[&<>"']/g, c => ({
+        '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'
+    }[c]));
+}
+
+// Loops instead of Math.max(...arr): spreading very large arrays overflows the
+// call stack in WebKitGTK's JavaScriptCore (measured: fails at 1M elements).
+function maxPayloadLen(frames) {
+    let m = 0;
+    for (const f of frames) if (f.payload.length > m) m = f.payload.length;
+    return m;
+}
+// Blob URLs instead of data: URLs: no URL-encoding pass over multi-MB
+// sessions. Verified in the Linux webview (WebKitGTK) with a 34k-frame
+// session. The URL is revoked later so the download has time to start.
+function downloadText(name, mime, text) {
+    const url = URL.createObjectURL(new Blob([text], { type: `${mime};charset=utf-8` }));
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = name;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 60000);
+}
+
+function minTimestamp(frames) {
+    let m = Infinity;
+    for (const f of frames) if (f.timestamp < m) m = f.timestamp;
+    return m;
+}
+function candumpLine(f) {
+    const hex = f.payload.map(b => b.toString(16).toUpperCase().padStart(2, '0')).join('');
+    return `(${f.timestamp.toFixed(6)}) can0 ${f.id}#${hex}`;
+}
+function minMax(arr) {
+    let min = Infinity, max = -Infinity;
+    for (const v of arr) { if (v < min) min = v; if (v > max) max = v; }
+    return [min, max];
+}
+
+// IDs stored in older session/annotation files may be un-normalised ("0123", "C9").
+function normalizeKey(k) {
+    return /^[0-9A-Fa-f]{1,8}$/.test(k) ? normalizeId(k) : k;
+}
+
+// Canonical ID form so the same message matches across formats:
+// standard IDs -> 3 hex digits, extended (29-bit) IDs -> 8 hex digits.
+// One rule for every format: an ID is extended if the format flags it (ASC
+// "x", DBC bit 31), if its value exceeds 11 bits, or if it is written with more
+// than 4 digits (candump/TRC write 29-bit IDs as 8 digits, even small ones).
+function normalizeId(hex, extended = false) {
+    const n = parseInt(hex, 16);
+    if (!extended && n <= 0x7FF && hex.length <= 4) return n.toString(16).toUpperCase().padStart(3, '0');
+    return n.toString(16).toUpperCase().padStart(8, '0');
+}
 
 // ── DOM refs ──────────────────────────────────────────────────────────────────
 const logInput       = document.getElementById('logInput');
@@ -146,6 +209,8 @@ function setupEventListeners() {
     // Live capture
     captureBtn.addEventListener('click', () => captureRunning ? stopCapture() : startCapture());
     populateCaptureInterfaces();
+    captureIfaceSelect.addEventListener('mousedown', populateCaptureInterfaces);
+    captureIfaceSelect.addEventListener('focus', populateCaptureInterfaces);
 
     // Keyboard navigation
     document.addEventListener('keydown', handleKeyNav);
@@ -177,6 +242,7 @@ function updateGraphToolbarState() {
 function parseLog() {
     const input = logInput.value.trim();
     if (!input) { showMessage('Paste some CAN log data first', 'error'); return; }
+    framesFromText = true;
 
     canFrames = [];
     canGroups.clear();
@@ -184,23 +250,20 @@ function parseLog() {
     fieldAnalysisMap.clear();
     graphOverlayIds.clear();
 
-    const lines = input.split('\n').filter(l => l.trim());
+    analysisState.clear();
+    const lines = input.split('\n');
     let parsed = 0, errors = 0;
 
     for (let li = 0; li < lines.length; li++) {
-        const line = lines[li];
+        const line = lines[li].trim();
+        if (!line || isHeaderLine(line)) continue;
         try {
-            const frame = parseLine(line.trim(), li);
-            if (frame) {
-                canFrames.push(frame);
-                parsed++;
-                if (!canGroups.has(frame.id)) canGroups.set(frame.id, []);
-                canGroups.get(frame.id).push(frame);
-            }
+            const frame = parseLine(line, li);
+            if (frame) { addFrame(frame); parsed++; }
         } catch { errors++; }
     }
 
-    canGroups.forEach((frames, id) => fieldAnalysisMap.set(id, detectChangingFields(frames)));
+    canGroups.forEach((_, id) => refreshAnalysis(id));
 
     updateIdList();
     updateFrameCount();
@@ -208,17 +271,42 @@ function parseLog() {
     if (canGroups.size > 0) selectCanId(Array.from(canGroups.keys())[0]);
 }
 
-function parseLine(line, idx = 0) {
-    // candump: (ts) iface ID#payload
-    const m1 = line.match(/^\((\d+\.\d+)\)\s+\w+\s+([0-9A-Fa-f]+)#([0-9A-Fa-f]*)$/);
-    if (m1) return buildFrame(m1[2].toUpperCase(), parseFloat(m1[1]), m1[3]);
+// Header/comment lines of .asc and .trc files: skipped, not counted as errors.
+function isHeaderLine(line) {
+    return line.startsWith(';') || line.startsWith('//') ||
+        /^(?:[\d.]+\s+)?(date|base|internal events|no internal events|begin triggerblock|end triggerblock|start of measurement)/i.test(line);
+}
 
-    // Vector .asc: ts  ch  ID  Rx/Tx  d  dlc  B0 B1 ...
+function addFrame(frame) {
+    canFrames.push(frame);
+    let g = canGroups.get(frame.id);
+    if (!g) { g = []; canGroups.set(frame.id, g); }
+    frame.gi = g.length;              // index within its ID group (O(1) lookup later)
+    g.push(frame);
+    let a = analysisState.get(frame.id);
+    if (!a) { a = { n: 0, prev: null, bytes: [] }; analysisState.set(frame.id, a); }
+    analysisAdd(a, frame.payload);
+}
+
+function parseLine(line, idx = 0) {
+    // candump -L: (ts) iface ID#payload   (classic CAN)
+    const m1 = line.match(/^\((\d+\.\d+)\)\s+\S+\s+([0-9A-Fa-f]+)#([0-9A-Fa-f]*)$/);
+    if (m1) return buildFrame(normalizeId(m1[2]), parseFloat(m1[1]), m1[3]);
+
+    // candump -L CAN FD: (ts) iface ID##<flags nibble><payload>
+    const mfd = line.match(/^\((\d+\.\d+)\)\s+\S+\s+([0-9A-Fa-f]+)##[0-9A-Fa-f]([0-9A-Fa-f]*)$/);
+    if (mfd) return buildFrame(normalizeId(mfd[2]), parseFloat(mfd[1]), mfd[3]);
+
+    // candump -L remote frame: (ts) iface ID#R[len] -> no payload, skip quietly
+    if (/^\((\d+\.\d+)\)\s+\S+\s+[0-9A-Fa-f]+#R\d*$/i.test(line)) return null;
+
+    // Vector .asc: ts  ch  ID[x]  Rx/Tx  d  dlc  B0 B1 ...
     // e.g.  "   0.000123  1  0CF  Rx   d 8  AA BB CC DD EE FF 00 11"
-    const m3 = line.match(/^\s*([\d.]+)\s+\d+\s+([0-9A-Fa-f]+)\s+\w+\s+d\s+\d+\s+((?:[0-9A-Fa-f]{2}\s*)+)/i);
+    //       "   0.000123  1  18FEF100x  Rx   d 8  ..."  (x = 29-bit extended ID)
+    const m3 = line.match(/^\s*([\d.]+)\s+\d+\s+([0-9A-Fa-f]+)(x?)\s+\w+\s+d\s+\d+\s+((?:[0-9A-Fa-f]{2}\s*)+)/i);
     if (m3) {
-        const hex = m3[3].trim().replace(/\s+/g, '');
-        return buildFrame(m3[2].toUpperCase(), parseFloat(m3[1]), hex);
+        const hex = m3[4].trim().replace(/\s+/g, '');
+        return buildFrame(normalizeId(m3[2], !!m3[3]), parseFloat(m3[1]), hex);
     }
 
     // PCAN .trc v1.1: idx)  ts  Rx/Tx  ID  dlc  B0 B1 ...
@@ -226,7 +314,7 @@ function parseLine(line, idx = 0) {
     const m4 = line.match(/^\s*\d+\)\s+([\d.]+)\s+\w+\s+([0-9A-Fa-f]+)\s+\d+\s+((?:[0-9A-Fa-f]{2}\s*)+)/i);
     if (m4) {
         const hex = m4[3].trim().replace(/\s+/g, '');
-        return buildFrame(m4[2].toUpperCase(), parseFloat(m4[1]) / 1000, hex);
+        return buildFrame(normalizeId(m4[2]), parseFloat(m4[1]) / 1000, hex);
     }
 
     // PCAN .trc v2.x: idx)  ts  DT  ID  dlc  B0 B1 ...
@@ -234,42 +322,53 @@ function parseLine(line, idx = 0) {
     const m5 = line.match(/^\s*\d+\)\s+([\d.]+)\s+DT\s+([0-9A-Fa-f]+)\s+\d+\s+((?:[0-9A-Fa-f]{2}\s*)+)/i);
     if (m5) {
         const hex = m5[3].trim().replace(/\s+/g, '');
-        return buildFrame(m5[2].toUpperCase(), parseFloat(m5[1]) / 1000, hex);
+        return buildFrame(normalizeId(m5[2]), parseFloat(m5[1]) / 1000, hex);
     }
 
     // simple: ID#payload — use sequential synthetic timestamps
     const m2 = line.match(/^([0-9A-Fa-f]+)#([0-9A-Fa-f]*)$/);
-    if (m2) return buildFrame(m2[1].toUpperCase(), idx * 0.001, m2[2]);
+    if (m2) return buildFrame(normalizeId(m2[1]), idx * 0.001, m2[2]);
 
     throw new Error('no match');
 }
 
 function buildFrame(id, timestamp, hex) {
+    if (hex.length % 2 !== 0) throw new Error('payload must contain complete bytes');
+    if (hex.length > 128) throw new Error('payload longer than 64 bytes');
+    if (!Number.isFinite(timestamp)) throw new Error('bad timestamp');
     const payload = [];
     for (let i = 0; i < hex.length; i += 2) payload.push(parseInt(hex.substr(i, 2), 16));
     return { id, timestamp, payload, dlc: payload.length };
 }
 
 // ── Field Analysis ────────────────────────────────────────────────────────────
-function detectChangingFields(frames) {
-    if (frames.length < 2) return [];
-    const maxBytes = Math.max(...frames.map(f => f.payload.length));
-    return Array.from({ length: maxBytes }, (_, j) => {
-        const vals = frames.filter(f => j < f.payload.length).map(f => f.payload[j]);
-        const unique = new Set(vals);
-        let changes = 0;
-        for (let i = 1; i < frames.length; i++) {
-            if (j < frames[i].payload.length && j < frames[i-1].payload.length &&
-                frames[i].payload[j] !== frames[i-1].payload[j]) changes++;
-        }
-        return {
-            bytePosition: j, changes,
-            changeFrequency: frames.length > 1 ? changes / (frames.length - 1) : 0,
-            uniqueValues: unique.size,
-            isStable: unique.size <= 1,
-            isVariable: unique.size > 1
-        };
-    });
+// Incremental per-ID byte analysis: O(1) per frame, so live capture does not
+// re-scan the whole history on every UI refresh.
+let analysisState = new Map();   // id -> { n, prev, bytes: [{ changes, seen:Uint8Array, unique }] }
+
+function analysisAdd(a, payload) {
+    for (let j = 0; j < payload.length; j++) {
+        let b = a.bytes[j];
+        if (!b) { b = { changes: 0, seen: new Uint8Array(256), unique: 0 }; a.bytes[j] = b; }
+        const v = payload[j];
+        if (!b.seen[v]) { b.seen[v] = 1; b.unique++; }
+        if (a.prev && j < a.prev.length && a.prev[j] !== v) b.changes++;
+    }
+    a.prev = payload;
+    a.n++;
+}
+
+function refreshAnalysis(id) {
+    const a = analysisState.get(id);
+    if (!a || a.n < 2) { fieldAnalysisMap.set(id, []); return; }
+    fieldAnalysisMap.set(id, a.bytes.map((b, j) => ({
+        bytePosition: j,
+        changes: b.changes,
+        changeFrequency: b.changes / (a.n - 1),
+        uniqueValues: b.unique,
+        isStable: b.unique <= 1,
+        isVariable: b.unique > 1
+    })));
 }
 
 // ── Sidebar ───────────────────────────────────────────────────────────────────
@@ -286,22 +385,17 @@ function updateIdList() {
         const changing = analysis.filter(f => f.isVariable).length;
         const dur = (frames[frames.length-1].timestamp - frames[0].timestamp).toFixed(3);
         const div = document.createElement('div');
-        div.className = 'id-item';
+        div.className = id === selectedId ? 'id-item selected' : 'id-item';
         div.dataset.id = id;
         const label = idLabels.get(id) || '';
         div.innerHTML = `
             <div class="id-info">
-                <span class="id-hex">${id}</span>
+                <span class="id-hex">${escapeHtml(id)}</span>
                 <span class="id-count">${frames.length} frames</span>
             </div>
-            <div class="id-stats">
-                <span>${dur}s</span>
-                ${changing
-                    ? `<span class="id-changing">${changing} changing</span>`
-                    : `<span class="id-static">static</span>`}
-            </div>
+            <div class="id-stats">${idStatsHtml(id)}</div>
             <div class="id-label-area" data-id="${id}">
-                <span class="id-label-text ${label ? '' : 'id-label-placeholder'}">${label || 'double-click to label'}</span>
+                <span class="id-label-text ${label ? '' : 'id-label-placeholder'}">${escapeHtml(label || 'double-click to label')}</span>
             </div>`;
         div.addEventListener('click', () => selectCanId(id));
         div.querySelector('.id-label-area').addEventListener('dblclick', e => {
@@ -310,6 +404,16 @@ function updateIdList() {
         });
         idList.appendChild(div);
     }
+    if (idFilter.value) filterIds();   // keep the sidebar filter across rebuilds
+}
+
+function idStatsHtml(id) {
+    const frames = canGroups.get(id);
+    const changing = (fieldAnalysisMap.get(id) || []).filter(f => f.isVariable).length;
+    const dur = (frames[frames.length-1].timestamp - frames[0].timestamp).toFixed(3);
+    return `<span>${dur}s</span>` + (changing
+        ? `<span class="id-changing">${changing} changing</span>`
+        : `<span class="id-static">static</span>`);
 }
 
 function filterIds() {
@@ -374,9 +478,8 @@ function applyFilter(frames, conds) {
 function buildByteCoverage(id) {
     const coverage = {};
     (annotations.get(id) || []).forEach((ann, idx) => {
-        const s = Math.floor(ann.startBit / 8);
-        const e = Math.floor((ann.startBit + ann.length - 1) / 8);
-        for (let b = s; b <= e; b++) {
+        const bytes = new Set(signalBitPositions(ann).map(p => p >> 3));
+        for (const b of bytes) {
             if (!coverage[b]) coverage[b] = [];
             coverage[b].push({ name: ann.name, idx });
         }
@@ -410,11 +513,11 @@ function renderHexDump() {
         return;
     }
 
-    const maxLen    = Math.max(...frames.map(f => f.payload.length));
+    const maxLen    = maxPayloadLen(frames);
     const hlType    = highlightMode.value;
     const baseFrame = allFrames[0];
     const coverage  = buildByteCoverage(selectedId);
-    const origIdxs  = frames.map(f => allFrames.indexOf(f));
+    const origIdxs  = frames.map(f => f.gi);   // was indexOf(): O(n²) per filter keystroke
     const colCount  = maxLen + 2;
 
     // Preserve scroll position when only highlight/annotation changes, not ID/filter
@@ -422,14 +525,14 @@ function renderHexDump() {
     const savedScrollTop = (vsScrollKey === renderKey) ? hexDumpContainer.scrollTop : 0;
     vsScrollKey = renderKey;
 
-    vs = { frames, allFrames, origIdxs, t0: allFrames[0].timestamp, maxLen, hlType, baseFrame, coverage };
+    vs = { frames, allFrames, origIdxs, t0: minTimestamp(allFrames), maxLen, hlType, baseFrame, coverage };
 
     // Build thead
     let thead = '<tr><th class="col-idx">#</th><th class="col-time">t (s)</th>';
     for (let j = 0; j < maxLen; j++) {
         const cov    = coverage[j];
         const badges = cov
-            ? cov.map(c => `<span class="sig-badge" style="background:${getColor(c.idx,0.75)}">${c.name}</span>`).join('')
+            ? cov.map(c => `<span class="sig-badge" style="background:${getColor(c.idx,0.75)}">${escapeHtml(c.name)}</span>`).join('')
             : '';
         thead += `<th class="col-byte">${badges}<span>B${j}</span></th>`;
     }
@@ -527,7 +630,7 @@ function buildRowHtml(frame, origIdx, frameIdx, t0, maxLen, hlType, baseFrame, c
             }
         }
 
-        const sigLabel = cov ? `<div class="tt-signal">Signal: ${cov.map(c => c.name).join(', ')}</div>` : '';
+        const sigLabel = cov ? `<div class="tt-signal">Signal: ${escapeHtml(cov.map(c => c.name).join(', '))}</div>` : '';
         const tooltip = `
             <div class="tt-title">B${j} · frame ${origIdx}</div>
             <div class="tt-row"><span>Hex</span><span>0x${hex}</span></div>
@@ -567,8 +670,8 @@ function buildIdOverlayPanel() {
         .filter(id => id !== selectedId)
         .map(id => `
             <label class="overlay-id-option">
-                <input type="checkbox" ${graphOverlayIds.has(id) ? 'checked' : ''} data-id="${id}">
-                <span>${id}</span>
+                <input type="checkbox" ${graphOverlayIds.has(id) ? 'checked' : ''} data-id="${escapeHtml(id)}">
+                <span>${escapeHtml(id)}</span>
             </label>`)
         .join('');
     idOverlayPanel.querySelectorAll('input').forEach(cb => {
@@ -589,99 +692,101 @@ function renderGraph() {
     const multiId    = activeIds.length > 1;
 
     const primaryFrames = canGroups.get(selectedId);
-    const t0 = primaryFrames[0].timestamp;
+    const t0 = minTimestamp(primaryFrames);   // earliest, even if the log is out of order
 
     const datasets = [];
     let hiddenCount = 0;
+    let sampled = false;
+    let noSignalsMsg = '';
 
     for (const id of activeIds) {
-        const frames  = canGroups.get(id);
+        const frames   = timeOrdered(canGroups.get(id));
         const analysis = fieldAnalysisMap.get(id) || [];
         const idColorBase = activeIds.indexOf(id) * 8;
+        const n = frames.length;
+        const xs = frames.map(f => f.timestamp - t0);
 
+        // Every series of one ID is computed first, then all are sampled at the
+        // same frame indices, so a tooltip shows every series for that frame.
+        const series = [];   // { label, color, ys, small }
         if (chartType === 'rate') {
-            const values = frames.slice(1).map((f, i) => (f.timestamp - frames[i].timestamp) * 1000);
-            datasets.push({
-                label: multiId ? `${id} interval` : 'Interval (ms)',
-                data: values,
-                borderColor: getColor(activeIds.indexOf(id)),
-                backgroundColor: getColor(activeIds.indexOf(id), 0.1),
-                borderWidth: 1.5, pointRadius: 0, fill: false, tension: 0, spanGaps: true
-            });
+            const ys = frames.map((f, i) => i === 0 ? null : (f.timestamp - frames[i-1].timestamp) * 1000);
+            series.push({ label: multiId ? `${id} interval` : 'Interval (ms)', color: activeIds.indexOf(id), ys });
         } else if (chartType === 'signals') {
             const anns = annotations.get(id) || [];
             if (!anns.length && !multiId) {
-                graphInfo.textContent = 'No signals defined — add annotations first';
+                noSignalsMsg = 'No signals defined — add annotations first';
             }
-            for (let ai = 0; ai < anns.length; ai++) {
-                const ann = anns[ai];
-                const values = frames.map(f => decodeSignal(ann, f.payload));
-                datasets.push({
-                    label: multiId ? `${id} ${ann.name}` : ann.name,
-                    data: values,
-                    borderColor: getColor(idColorBase + ai),
-                    backgroundColor: getColor(idColorBase + ai, 0.07),
-                    borderWidth: 1.5,
-                    pointRadius: frames.length > 200 ? 0 : 2,
-                    pointHoverRadius: 4,
-                    fill: false, tension: 0, spanGaps: true
-                });
-            }
+            anns.forEach((ann, ai) => series.push({
+                label: multiId ? `${id} ${ann.name}` : ann.name,
+                color: idColorBase + ai,
+                ys: frames.map(f => decodeSignalMux(ann, f.payload, anns))
+            }));
         } else {
-            const maxBytes = Math.max(...frames.map(f => f.payload.length));
+            const maxBytes = maxPayloadLen(frames);
             for (let j = 0; j < maxBytes; j++) {
-                const ba = analysis[j];
-                if (hideStatic && ba?.isStable) { if (!multiId) hiddenCount++; continue; }
-
-                const values = frames.map((f, i) => {
+                if (hideStatic && analysis[j]?.isStable) { if (!multiId) hiddenCount++; continue; }
+                const ys = frames.map((f, i) => {
                     if (j >= f.payload.length) return null;
-                    if (isDelta) {
-                        if (i === 0) return 0;
-                        const prev = frames[i-1];
-                        return j < prev.payload.length ? f.payload[j] - prev.payload[j] : null;
-                    }
-                    return f.payload[j];
+                    if (!isDelta) return f.payload[j];
+                    if (i === 0) return 0;
+                    const prev = frames[i-1];
+                    return j < prev.payload.length ? f.payload[j] - prev.payload[j] : null;
                 });
-
-                datasets.push({
-                    label: multiId ? `${id} B${j}` : `B${j}`,
-                    data: values,
-                    borderColor: getColor(idColorBase + j),
-                    backgroundColor: getColor(idColorBase + j, 0.07),
-                    borderWidth: 1.5,
-                    pointRadius: frames.length > 200 ? 0 : 2,
-                    pointHoverRadius: 4,
-                    fill: false, tension: 0, spanGaps: true
-                });
+                series.push({ label: multiId ? `${id} B${j}` : `B${j}`, color: idColorBase + j, ys });
             }
         }
+
+        const idx = alignedSampleIndices(n, series.map(s => s.ys));
+        for (const sr of series) {
+            const data = idx
+                ? idx.map(i => ({ x: xs[i], y: sr.ys[i] }))
+                : xs.map((x, i) => ({ x, y: sr.ys[i] }));
+            if (chartType === 'rate' && data.length) data.shift();   // first frame has no interval
+            datasets.push({
+                label: sr.label,
+                data,
+                borderColor: getColor(sr.color),
+                backgroundColor: getColor(sr.color, chartType === 'rate' ? 0.1 : 0.07),
+                borderWidth: 1.5,
+                pointRadius: chartType === 'rate' || n > 200 ? 0 : 2,
+                pointHoverRadius: 4,
+                fill: false, tension: 0, spanGaps: true
+            });
+        }
+        if (idx) sampled = true;
     }
 
-    graphInfo.textContent = hiddenCount > 0
-        ? `${hiddenCount} static byte${hiddenCount !== 1 ? 's' : ''} hidden`
-        : multiId ? `${activeIds.length} IDs overlaid` : '';
+    graphInfo.textContent = [
+        hiddenCount > 0 ? `${hiddenCount} static byte${hiddenCount !== 1 ? 's' : ''} hidden` : '',
+        multiId ? `${activeIds.length} IDs overlaid` : '',
+        sampled ? 'downsampled for display (min/max kept)' : '',
+        noSignalsMsg
+    ].filter(Boolean).join(' · ');
 
-    const labelFrames = chartType === 'rate' ? primaryFrames.slice(1) : primaryFrames;
-    const labels = labelFrames.map(f => (f.timestamp - t0).toFixed(3));
+    // x = real time offset per frame, so IDs with different rates line up when overlaid
 
     if (chart) chart.destroy();
     const ctx = deltaChartEl.getContext('2d');
     chart = new Chart(ctx, {
         type: 'line',
-        data: { labels, datasets },
+        data: { datasets },
         options: {
             responsive: true,
             maintainAspectRatio: false,
             animation: false,
+            parsing: false,
+            normalized: true,
             plugins: {
                 legend: {
                     display: true, position: 'top',
                     labels: { boxWidth: 12, padding: 8, font: { size: 11 } }
                 },
                 tooltip: {
-                    mode: 'index', intersect: false,
+                    // single ID: all series share frame indices, so 'index' lists every series
+                    mode: multiId ? 'nearest' : 'index', axis: 'x', intersect: false,
                     callbacks: {
-                        title: items => `t+${items[0].label}s  (frame ${items[0].dataIndex})`,
+                        title: items => `t+${items[0].parsed.x.toFixed(3)}s`,
                         label: ctx => {
                             const v = ctx.parsed.y;
                             if (v === null) return null;
@@ -706,8 +811,10 @@ function renderGraph() {
             },
             scales: {
                 x: {
+                    type: 'linear',
+                    bounds: 'data',
                     title: { display: true, text: 'Time offset (s)' },
-                    ticks: { maxTicksLimit: 12, maxRotation: 0 }
+                    ticks: { maxTicksLimit: 12, maxRotation: 0, callback: (v, i, ticks) => formatTimeTick(v, ticks) }
                 },
                 y: {
                     min: (chartType === 'rate' || isDelta || chartType === 'signals') ? undefined : 0,
@@ -722,10 +829,58 @@ function renderGraph() {
                     }
                 }
             },
-            interaction: { mode: 'index', axis: 'x', intersect: false }
+            interaction: { mode: multiId ? 'nearest' : 'index', axis: 'x', intersect: false }
         }
     });
     updateGraphToolbarState();
+}
+
+// Frames sorted by time (only copies when the log is out of order, e.g. two
+// concatenated captures). Chart.js with parsing:false requires sorted x.
+function timeOrdered(frames) {
+    for (let i = 1; i < frames.length; i++) {
+        if (frames[i].timestamp < frames[i-1].timestamp)
+            return frames.slice().sort((a, b) => a.timestamp - b.timestamp);
+    }
+    return frames;
+}
+
+// Shared downsampling for all series of one ID: per bucket keep the first
+// frame plus each series' min and max frame, so spikes survive and every
+// series is sampled at the same frame indices. Returns null if not needed.
+// Each bucket keeps up to 1 + 2·S frames (S = series), so the bucket count is
+// derived from the series count to keep every dataset near GRAPH_MAX_POINTS.
+const GRAPH_MAX_POINTS = 4000;
+function alignedSampleIndices(n, seriesYs) {
+    if (n <= GRAPH_MAX_POINTS) return null;
+    const buckets = Math.max(20, Math.floor(GRAPH_MAX_POINTS / (1 + 2 * seriesYs.length)));
+    const out = [];
+    for (let b = 0; b < buckets; b++) {
+        const a = Math.floor(b * n / buckets), e = Math.floor((b + 1) * n / buckets);
+        if (a >= e) continue;
+        const pick = new Set([a]);
+        for (const ys of seriesYs) {
+            let mi = -1, ma = -1, mv = Infinity, Mv = -Infinity;
+            for (let i = a; i < e; i++) {
+                const y = ys[i];
+                if (y === null || y === undefined) continue;
+                if (y < mv) { mv = y; mi = i; }
+                if (y > Mv) { Mv = y; ma = i; }
+            }
+            if (mi >= 0) pick.add(mi);
+            if (ma >= 0) pick.add(ma);
+        }
+        for (const i of [...pick].sort((x, y) => x - y)) out.push(i);
+    }
+    if (out[out.length - 1] !== n - 1) out.push(n - 1);
+    return out;
+}
+
+// Enough decimals that adjacent tick labels differ (zoomed-in or ms-spaced data)
+function formatTimeTick(v, ticks) {
+    const step = ticks.length > 1 ? Math.abs(ticks[1].value - ticks[0].value) : 1;
+    const decimals = step > 0 ? Math.min(6, Math.max(0, Math.ceil(-Math.log10(step)))) : 3;
+    return Number(v).toFixed(decimals);
 }
 
 // ── Bit Map ───────────────────────────────────────────────────────────────────
@@ -737,7 +892,7 @@ function renderBitMap() {
 
     const canvas  = bitMapCanvas;
     const ctx     = canvas.getContext('2d');
-    const maxBytes = Math.max(...frames.map(f => f.payload.length));
+    const maxBytes = maxPayloadLen(frames);
 
     // Subsampling for large datasets
     const subsample    = frames.length > 1000 ? Math.ceil(frames.length / 1000) : 1;
@@ -762,12 +917,16 @@ function renderBitMap() {
     ctx.fillText(`${frames.length} frames${subsample > 1 ? ` · 1:${subsample} subsampled` : ''}`, LEFT, 14);
 
     // Pre-compute bit stability for all bits
+    // One pass: OR/AND masks per byte (was 64 filter+map passes over all frames)
+    const orMask = new Uint8Array(maxBytes), andMask = new Uint8Array(maxBytes).fill(0xFF);
+    for (const f of frames) {
+        for (let j = 0; j < f.payload.length; j++) { orMask[j] |= f.payload[j]; andMask[j] &= f.payload[j]; }
+    }
     const bitStats = [];
     for (let b = 0; b < maxBytes; b++) {
         for (let bi = 7; bi >= 0; bi--) {
-            const vals = frames.filter(f => b < f.payload.length).map(f => (f.payload[b] >> bi) & 1);
-            const has0 = vals.includes(0), has1 = vals.includes(1);
-            bitStats.push({ toggle: has0 && has1, staticVal: has1 ? 1 : 0 });
+            const has1 = (orMask[b] >> bi) & 1, has0 = !((andMask[b] >> bi) & 1);
+            bitStats.push({ toggle: !!(has0 && has1), staticVal: has1 ? 1 : 0 });
         }
     }
 
@@ -881,7 +1040,7 @@ function renderStats() {
 
     const frames   = canGroups.get(selectedId);
     const analysis = fieldAnalysisMap.get(selectedId) || [];
-    const maxBytes = Math.max(...frames.map(f => f.payload.length));
+    const maxBytes = maxPayloadLen(frames);
 
     let html = `<div class="stats-header">
         <strong>ID ${selectedId}</strong> — ${frames.length} frames, DLC ${frames[0].dlc}
@@ -897,8 +1056,7 @@ function renderStats() {
         const vals = frames.filter(f => j < f.payload.length).map(f => f.payload[j]);
         if (!vals.length) continue;
 
-        const min  = Math.min(...vals);
-        const max  = Math.max(...vals);
+        const [min, max] = minMax(vals);
         const mean = vals.reduce((a, b) => a + b, 0) / vals.length;
         const stdev = Math.sqrt(vals.reduce((a, b) => a + (b - mean) ** 2, 0) / vals.length);
         const unique = new Set(vals).size;
@@ -932,8 +1090,9 @@ function renderStats() {
         for (let i = 1; i < frames.length; i++)
             intervals.push(frames[i].timestamp - frames[i-1].timestamp);
 
-        const minI  = Math.min(...intervals) * 1000;
-        const maxI  = Math.max(...intervals) * 1000;
+        const [minS, maxS] = minMax(intervals);
+        const minI  = minS * 1000;
+        const maxI  = maxS * 1000;
         const meanI = intervals.reduce((a, b) => a + b, 0) / intervals.length * 1000;
         const dur   = frames[frames.length-1].timestamp - frames[0].timestamp;
 
@@ -962,7 +1121,8 @@ function handleDBCImport(e) {
         const result = applyDBC(parseDBC(ev.target.result));
         showMessage(
             `DBC: ${result.applied} signals applied to ${result.matched} IDs` +
-            (result.skipped ? ` · ${result.skipped} IDs not in log` : ''),
+            (result.skipped ? ` · ${result.skipped} IDs not in log` : '') +
+            (result.invalid ? ` · ${result.invalid} invalid signals ignored` : ''),
             'success'
         );
         renderAnnotations();
@@ -979,22 +1139,26 @@ function parseDBC(text) {
         const msgM = line.match(/^BO_\s+(\d+)\s+\w+\s*:/);
         if (msgM) {
             const rawId = parseInt(msgM[1]);
-            currentId = (rawId & 0x1FFFFFFF).toString(16).toUpperCase();
+            const isExt = rawId > 0x7FFFFFFF;   // DBC flags 29-bit IDs with bit 31
+            currentId = normalizeId((rawId & 0x1FFFFFFF).toString(16), isExt);
             if (!messages[currentId]) messages[currentId] = [];
             continue;
         }
         if (currentId) {
             // SG_ name : startBit|length@byteOrder signedness (factor,offset) [min|max] "unit"
-            const sg = line.match(/^\s+SG_\s+(\w+)\s*:\s*(\d+)\|(\d+)@([01])([+-])\s*\(([^,]+),([^)]+)\)\s*\[[^\]]*\]\s*"([^"]*)"/);
+            // optional multiplex indicator: "M" (multiplexor) or "m<N>" (multiplexed)
+            const sg = line.match(/^\s+SG_\s+(\w+)(?:\s+(M|m\d+)M?)?\s*:\s*(\d+)\|(\d+)@([01])([+-])\s*\(([^,]+),([^)]+)\)\s*\[[^\]]*\]\s*"([^"]*)"/);
             if (sg) messages[currentId].push({
                 name:      sg[1],
-                startBit:  parseInt(sg[2]),
-                length:    parseInt(sg[3]),
-                byteOrder: sg[4] === '1' ? 'intel' : 'motorola',
-                type:      sg[5] === '+' ? 'unsigned' : 'signed',
-                factor:    parseFloat(sg[6]),
-                offset:    parseFloat(sg[7]),
-                unit:      sg[8]
+                startBit:  parseInt(sg[3]),
+                length:    parseInt(sg[4]),
+                byteOrder: sg[5] === '1' ? 'intel' : 'motorola',
+                type:      sg[6] === '+' ? 'unsigned' : 'signed',
+                factor:    parseFloat(sg[7]),
+                offset:    parseFloat(sg[8]),
+                unit:      sg[9],
+                ...(sg[2] === 'M' ? { isMultiplexor: true } : {}),
+                ...(sg[2] && sg[2] !== 'M' ? { muxValue: parseInt(sg[2].slice(1)) } : {})
             });
         }
     }
@@ -1002,37 +1166,87 @@ function parseDBC(text) {
 }
 
 function applyDBC(dbcMessages) {
-    let applied = 0, matched = 0, skipped = 0;
+    let applied = 0, matched = 0, skipped = 0, invalid = 0;
     for (const [dbcId, signals] of Object.entries(dbcMessages)) {
-        const loadedId = Array.from(canGroups.keys())
-            .find(id => parseInt(id, 16) === parseInt(dbcId, 16));
+        const loadedId = canGroups.has(dbcId) ? dbcId : null;
         if (!loadedId) { skipped++; continue; }
         matched++;
         if (!annotations.has(loadedId)) annotations.set(loadedId, []);
-        for (const s of signals) { annotations.get(loadedId).push(s); applied++; }
+        for (const s of signals) {
+            const clean = sanitizeAnnotation(s);
+            if (!clean) { invalid++; continue; }
+            annotations.get(loadedId).push(clean); applied++;
+        }
     }
-    return { applied, matched, skipped };
+    return { applied, matched, skipped, invalid };
 }
 
 // ── Annotations ───────────────────────────────────────────────────────────────
-function decodeSignal(ann, payload) {
-    const { startBit, length, type, factor, offset, byteOrder } = ann;
-    let value = 0;
-    if (byteOrder === 'intel') {
-        for (let i = 0; i < length; i++) {
-            const ab = startBit + i;
-            const bi = Math.floor(ab / 8), bp = ab % 8;
-            if (bi < payload.length) value |= (((payload[bi] >> bp) & 1) << i);
-        }
-    } else {
-        for (let i = 0; i < length; i++) {
-            const ab = startBit + i;
-            const bi = Math.floor(ab / 8), bp = 7 - (ab % 8);
-            if (bi < payload.length) value = (value << 1) | ((payload[bi] >> bp) & 1);
-        }
+// Bit positions (byte, bitInByte) of a signal, MSB-first for Motorola and
+// LSB-first for Intel, using DBC start-bit semantics:
+//  - Intel (@1): startBit is the LSB; bits count upward.
+//  - Motorola (@0): startBit is the MSB in "sawtooth" numbering; within a byte
+//    bits count down 7..0, then continue at bit 7 of the next byte.
+function signalBitPositions(ann) {
+    const out = [];
+    const len = Math.max(0, Math.min(64, ann.length | 0));
+    let pos = ann.startBit | 0;
+    for (let i = 0; i < len; i++) {
+        out.push(pos);
+        if (ann.byteOrder === 'intel') pos += 1;
+        else pos = (pos % 8 === 0) ? pos + 15 : pos - 1;
     }
-    if (type === 'signed' && (value & (1 << (length - 1)))) value -= (1 << length);
-    return value * factor + offset;
+    return out;
+}
+
+// Arithmetic instead of 32-bit bitwise ops, so signals up to 53 bits decode
+// exactly (bitwise <<, | wrapped at 32 bits and broke signed handling).
+function decodeRaw(ann, payload) {
+    const positions = signalBitPositions(ann);
+    const len = positions.length;
+    let value = 0;
+    for (let i = 0; i < len; i++) {
+        const pos = positions[i];
+        const byte = pos >> 3;
+        const bit = byte < payload.length ? (payload[byte] >> (pos & 7)) & 1 : 0;
+        if (ann.byteOrder === 'intel') value += bit * 2 ** i;          // LSB first
+        else value = value * 2 + bit;                                   // MSB first
+    }
+    if (ann.type === 'signed' && len > 0 && value >= 2 ** (len - 1)) value -= 2 ** len;
+    return value;
+}
+
+function decodeSignal(ann, payload) {
+    return decodeRaw(ann, payload) * (ann.factor ?? 1) + (ann.offset ?? 0);
+}
+
+// Multiplexed signals (DBC "m<N>") are only valid when the multiplexor ("M")
+// of the same message carries value N. Returns null otherwise.
+function decodeSignalMux(ann, payload, anns) {
+    if (ann.muxValue != null) {
+        const muxer = anns.find(a => a.isMultiplexor);
+        if (muxer && decodeRaw(muxer, payload) !== ann.muxValue) return null;
+    }
+    return decodeSignal(ann, payload);
+}
+
+// Validate/normalise annotations coming from JSON files (session, import).
+function sanitizeAnnotation(a) {
+    if (!a || typeof a !== 'object') return null;
+    const startBit = parseInt(a.startBit), length = parseInt(a.length);
+    if (!Number.isFinite(startBit) || !Number.isFinite(length) || startBit < 0 || startBit > 511 || length < 1 || length > 64) return null;
+    const factor = parseFloat(a.factor), offset = parseFloat(a.offset);
+    return {
+        name: String(a.name ?? 'signal').slice(0, 128),
+        startBit, length,
+        byteOrder: a.byteOrder === 'intel' ? 'intel' : 'motorola',
+        type: a.type === 'signed' ? 'signed' : 'unsigned',
+        factor: Number.isFinite(factor) ? factor : 1,
+        offset: Number.isFinite(offset) ? offset : 0,
+        unit: String(a.unit ?? '').slice(0, 32),
+        ...(a.isMultiplexor ? { isMultiplexor: true } : {}),
+        ...(Number.isInteger(a.muxValue) ? { muxValue: a.muxValue } : {})
+    };
 }
 
 function renderAnnotations() {
@@ -1051,24 +1265,34 @@ function renderAnnotations() {
 
     annotationList.innerHTML = anns.map((ann, idx) => {
         const [r, g, b] = getColorTuple(idx);
-        const sB = Math.floor(ann.startBit / 8);
-        const eB = Math.floor((ann.startBit + ann.length - 1) / 8);
+        const bytes = signalBitPositions(ann).map(p => p >> 3);
+        const sB = Math.min(...bytes), eB = Math.max(...bytes);   // ≤64 elements
         let decoded = '';
         if (latest) {
-            const v = decodeSignal(ann, latest.payload);
-            const fmt = Number.isInteger(v) ? v : v.toFixed(4);
-            decoded = `<div class="annotation-value">Latest: <strong>${fmt}${ann.unit ? ' '+ann.unit : ''}</strong></div>`;
+            const v = decodeSignalMux(ann, latest.payload, anns);
+            const fmt = v === null ? '— (mux inactive)' : Number.isInteger(v) ? v : v.toFixed(4);
+            decoded = `<div class="annotation-value">Latest: <strong>${escapeHtml(fmt)}${ann.unit ? ' '+escapeHtml(ann.unit) : ''}</strong></div>`;
         }
         return `<div class="annotation-item" style="border-left-color:rgba(${r},${g},${b},0.85)">
             <div class="annotation-header">
-                <h4>${ann.name}</h4>
-                <button class="btn-icon btn-delete" onclick="deleteAnnotation('${selectedId}',${idx})">✕</button>
+                <h4>${escapeHtml(ann.name)}${ann.isMultiplexor ? ' <small>(mux)</small>' : ann.muxValue != null ? ` <small>(m${ann.muxValue})</small>` : ''}</h4>
+                <button class="btn-icon btn-delete" data-idx="${idx}" title="Delete annotation">✕</button>
             </div>
-            <p>Bits ${ann.startBit}–${ann.startBit+ann.length-1} · ${ann.length} bits · B${sB}${sB!==eB?`–B${eB}`:''}</p>
-            <p>${ann.byteOrder==='intel'?'Intel LE':'Motorola BE'} · ${ann.type} · ×${ann.factor} +${ann.offset}${ann.unit?' · '+ann.unit:''}</p>
+            <p>${bitRangeText(ann)} · ${ann.length} bits · B${sB}${sB!==eB?`–B${eB}`:''}</p>
+            <p>${ann.byteOrder==='intel'?'Intel LE':'Motorola BE'} · ${escapeHtml(ann.type)} · ×${escapeHtml(ann.factor)} +${escapeHtml(ann.offset)}${ann.unit?' · '+escapeHtml(ann.unit):''}</p>
             ${decoded}
         </div>`;
     }).join('');
+    annotationList.querySelectorAll('.btn-delete').forEach(btn =>
+        btn.addEventListener('click', () => deleteAnnotation(selectedId, parseInt(btn.dataset.idx))));
+}
+
+// Intel: bits run upward from the LSB. Motorola: start bit is the MSB and the
+// bits run downward through the sawtooth, so show MSB → LSB explicitly.
+function bitRangeText(ann) {
+    const pos = signalBitPositions(ann);
+    if (ann.byteOrder === 'intel') return `Bits ${pos[0]}–${pos[pos.length - 1]}`;
+    return `MSB bit ${pos[0]} → LSB bit ${pos[pos.length - 1]}`;
 }
 
 function deleteAnnotation(id, index) {
@@ -1095,16 +1319,21 @@ function addAnnotation(e) {
     });
     if (!valid) { showMessage('Fill in required fields (Name, Start Bit, Length)', 'error'); return; }
 
-    const ann = {
+    const ann = sanitizeAnnotation({
         name:      nameEl.value.trim(),
-        startBit:  parseInt(startEl.value),
-        length:    parseInt(lengthEl.value),
+        startBit:  startEl.value,
+        length:    lengthEl.value,
         type:      document.getElementById('signalType').value,
         byteOrder: document.getElementById('signalByteOrder').value,
         factor:    parseFloat(document.getElementById('signalFactor').value) || 1,
         offset:    parseFloat(document.getElementById('signalOffset').value) || 0,
         unit:      document.getElementById('signalUnit').value
-    };
+    });
+    if (!ann) {
+        startEl.classList.add('input-error'); lengthEl.classList.add('input-error');
+        showMessage('Start bit must be 0–511 and length 1–64', 'error');
+        return;
+    }
     if (!annotations.has(selectedId)) annotations.set(selectedId, []);
     annotations.get(selectedId).push(ann);
     renderAnnotations();
@@ -1144,10 +1373,11 @@ function copyFrameAs(frame, format) {
 // ── Clear / Export ────────────────────────────────────────────────────────────
 function clearAll() {
     if (captureRunning) stopCapture();
-    canFrames = []; canGroups.clear(); fieldAnalysisMap.clear();
+    canFrames = []; canGroups.clear(); fieldAnalysisMap.clear(); analysisState.clear(); liveDirtyIds.clear();
     annotations.clear(); graphOverlayIds.clear(); idLabels.clear();
     selectedId = null; hexFrameIdx = 0; vs = null;
     logInput.value = '';
+    framesFromText = true;
     idList.innerHTML = '<p class="empty-message">No data loaded. Paste CAN log and click Parse.</p>';
     hexDumpContainer.innerHTML = '<p class="empty-message">Select a CAN ID to view hex dump</p>';
     hexDumpContainer.onscroll = null;
@@ -1164,12 +1394,8 @@ function clearAll() {
 
 function exportAnnotations() {
     if (!canGroups.size) { showMessage('No data to export', 'error'); return; }
-    const a = document.createElement('a');
-    a.href = 'data:application/json;charset=utf-8,' + encodeURIComponent(
-        JSON.stringify({ annotations: Object.fromEntries(annotations), timestamp: new Date().toISOString() }, null, 2)
-    );
-    a.download = 'can-annotations.json';
-    a.click();
+    downloadText('can-annotations.json', 'application/json',
+        JSON.stringify({ version: 3, annotations: Object.fromEntries(annotations), timestamp: new Date().toISOString() }, null, 2));
     showMessage('Annotations exported', 'success');
 }
 
@@ -1219,12 +1445,12 @@ function updateFrameCount() {
     frameCount.textContent = `Frames: ${canFrames.length} | IDs: ${canGroups.size}`;
 }
 
-function showMessage(msg, type = 'info') {
+function showMessage(msg, type = 'info', ms = 3000) {
     statusMessage.textContent = msg;
     statusMessage.className = `status-${type}`;
     setTimeout(() => {
         if (statusMessage.textContent === msg) { statusMessage.textContent = 'Ready'; statusMessage.className = ''; }
-    }, 3000);
+    }, ms);
 }
 
 // ── File Open ─────────────────────────────────────────────────────────────────
@@ -1242,16 +1468,14 @@ function openLogFile(file) {
 function saveSession() {
     if (!canGroups.size) { showMessage('No data to save', 'error'); return; }
     const session = {
-        version: 2,
+        version: 3,   // v3: manual Motorola start bits use DBC (MSB, sawtooth) numbering
         savedAt: new Date().toISOString(),
-        log: logInput.value,
+        // after a live capture the textarea doesn't hold the frames: serialise them
+        log: framesFromText ? logInput.value : canFrames.map(candumpLine).join('\n'),
         annotations: Object.fromEntries(annotations),
         idLabels: Object.fromEntries(idLabels)
     };
-    const a = document.createElement('a');
-    a.href = 'data:application/json;charset=utf-8,' + encodeURIComponent(JSON.stringify(session, null, 2));
-    a.download = `can-session-${Date.now()}.json`;
-    a.click();
+    downloadText(`can-session-${Date.now()}.json`, 'application/json', JSON.stringify(session));
     showMessage('Session saved', 'success');
 }
 
@@ -1267,20 +1491,28 @@ function loadSession(file) {
 
             // Restore annotations + labels after parseLog re-populates canGroups
             if (session.annotations) {
-                for (const [id, anns] of Object.entries(session.annotations)) {
-                    if (canGroups.has(id)) annotations.set(id, anns);
+                for (const [rawId, anns] of Object.entries(session.annotations)) {
+                    const id = normalizeKey(rawId);
+                    if (canGroups.has(id) && Array.isArray(anns))
+                        annotations.set(id, anns.map(sanitizeAnnotation).filter(Boolean));
                 }
             }
             if (session.idLabels) {
-                for (const [id, label] of Object.entries(session.idLabels)) {
-                    if (canGroups.has(id)) idLabels.set(id, label);
+                for (const [rawId, label] of Object.entries(session.idLabels)) {
+                    const id = normalizeKey(rawId);
+                    if (canGroups.has(id)) idLabels.set(id, String(label).slice(0, 64));
                 }
             }
 
             updateIdList();
             renderAnnotations();
             renderHexDump();
-            showMessage(`Session loaded: ${file.name}`, 'success');
+            // Sessions before v3 (app v0.1.0) interpreted hand-entered Motorola
+            // start bits differently; flag them so the user can re-check.
+            const oldMotorola = (session.version ?? 1) < 3 &&
+                [...annotations.values()].some(list => list.some(a => a.byteOrder === 'motorola'));
+            if (oldMotorola) showMessage('Session from v0.1.0: check hand-entered Motorola signals, start-bit numbering changed (now DBC MSB convention)', 'error', 12000);
+            else showMessage(`Session loaded: ${file.name}`, 'success');
         } catch (err) {
             showMessage(`Failed to load session: ${err.message}`, 'error');
         }
@@ -1300,7 +1532,9 @@ function exportDecodedCSV() {
     for (const [id, anns] of annotations) {
         for (const ann of anns) sigHeaders.push(`${id}:${ann.name}${ann.unit ? ' ('+ann.unit+')' : ''}`);
     }
-    rows.push([...header, ...sigHeaders].join(','));
+    // RFC 4180 quoting: signal names/units may contain commas or quotes
+    const csvCell = v => /[",\r\n]/.test(String(v)) ? `"${String(v).replace(/"/g, '""')}"` : String(v);
+    rows.push([...header, ...sigHeaders].map(csvCell).join(','));
 
     for (const [id, frames] of canGroups) {
         const anns = annotations.get(id) || [];
@@ -1310,18 +1544,17 @@ function exportDecodedCSV() {
             // For each global signal column, emit value only if it belongs to this id
             for (const [sid, sanns] of annotations) {
                 for (const ann of sanns) {
-                    if (sid === id) row.push(decodeSignal(ann, f.payload).toFixed(6));
-                    else row.push('');
+                    if (sid === id) {
+                        const v = decodeSignalMux(ann, f.payload, sanns);
+                        row.push(v === null ? '' : v.toFixed(6));
+                    } else row.push('');
                 }
             }
             rows.push(row.join(','));
         }
     }
 
-    const a = document.createElement('a');
-    a.href = 'data:text/csv;charset=utf-8,' + encodeURIComponent(rows.join('\n'));
-    a.download = 'can-decoded.csv';
-    a.click();
+    downloadText('can-decoded.csv', 'text/csv', rows.join('\n'));
     showMessage('CSV exported', 'success');
 }
 
@@ -1333,15 +1566,20 @@ function importSignals(file) {
             const data = JSON.parse(e.target.result);
             const src = data.annotations || data; // handle both session files and bare annotation exports
             let applied = 0;
-            for (const [id, anns] of Object.entries(src)) {
+            for (const [rawId, anns] of Object.entries(src)) {
                 if (!Array.isArray(anns)) continue;
+                const id = normalizeKey(rawId);
+                const clean = anns.map(sanitizeAnnotation).filter(Boolean);
                 if (!annotations.has(id)) annotations.set(id, []);
-                annotations.get(id).push(...anns);
-                applied += anns.length;
+                annotations.get(id).push(...clean);
+                applied += clean.length;
             }
             renderAnnotations();
             renderHexDump();
-            showMessage(`Imported ${applied} signal${applied !== 1 ? 's' : ''}`, 'success');
+            const oldMotorola = (data.version ?? 1) < 3 && Object.values(src).some(list =>
+                Array.isArray(list) && list.some(a => a?.byteOrder === 'motorola'));
+            if (oldMotorola) showMessage(`Imported ${applied} signal${applied !== 1 ? 's' : ''}. File is from v0.1.0: check hand-entered Motorola signals, start-bit numbering changed (now DBC MSB convention)`, 'error', 12000);
+            else showMessage(`Imported ${applied} signal${applied !== 1 ? 's' : ''}`, 'success');
         } catch (err) {
             showMessage(`Import failed: ${err.message}`, 'error');
         }
@@ -1356,6 +1594,7 @@ function startLabelEdit(area, id) {
     input.type = 'text';
     input.value = currentLabel;
     input.className = 'id-label-input';
+    input.maxLength = 64;            // same limit sessions enforce on load
     input.placeholder = 'label…';
     area.innerHTML = '';
     area.appendChild(input);
@@ -1416,52 +1655,93 @@ function handleKeyNav(e) {
 }
 
 // ── Live Capture ──────────────────────────────────────────────────────────────
+// Re-queried whenever the dropdown is opened, so an interface created after
+// launch (e.g. vcan0) shows up without restarting the app.
 async function populateCaptureInterfaces() {
     if (!window.__TAURI__) { captureGroup.style.display = 'none'; return; }
+    if (captureRunning) return;
     try {
         const { invoke } = window.__TAURI__.core;
         const ifaces = await invoke('get_can_interfaces');
+        const current = captureIfaceSelect.value;
+        const list = ifaces.length ? ifaces : ['any'];
+        if (list.join() === [...captureIfaceSelect.options].map(o => o.value).join()) return;
         captureIfaceSelect.innerHTML = '';
-        const defaults = ifaces.length ? ifaces : ['any', 'can0', 'vcan0'];
-        defaults.forEach(iface => {
+        list.forEach(iface => {
             const opt = document.createElement('option');
             opt.value = iface;
             opt.textContent = iface;
             captureIfaceSelect.appendChild(opt);
         });
+        if (list.includes(current)) captureIfaceSelect.value = current;
     } catch {
-        // non-Tauri env or no interfaces — leave default
+        // non-Tauri env — leave as is
     }
 }
 
+function onCaptureFrames(p) {
+    for (const line of p.lines || []) {
+        try {
+            const frame = parseLine(String(line).trim(), canFrames.length);
+            if (frame) appendLiveFrame(frame);
+        } catch { /* skip unparseable lines */ }
+    }
+}
+
+function onCaptureStopped(p) {
+    clearCaptureListeners();
+    captureRunning = false;
+    captureGeneration = null;
+    updateCaptureUI();
+    flushLiveUpdate(true);   // final redraw, including the graph
+    // carries candump's stderr when it failed (missing interface, permissions…)
+    if (p.error) showMessage(`Capture ended: ${p.error}`, 'error');
+    else showMessage('Capture ended', 'info');
+}
+
+let captureStarting = false;
+
 async function startCapture() {
     if (!window.__TAURI__) { showMessage('Live capture requires the desktop app', 'error'); return; }
+    if (captureStarting || captureRunning) return;      // ignore double clicks
+    captureStarting = true;
+    captureBtn.disabled = true;
     const iface = captureIfaceSelect.value || 'any';
     try {
         const { invoke } = window.__TAURI__.core;
         const { listen }  = window.__TAURI__.event;
 
-        captureUnlisten = await listen('can_frame', ev => {
-            try {
-                const frame = parseLine(ev.payload.trim(), canFrames.length);
-                if (frame) appendLiveFrame(frame);
-            } catch { /* skip unparseable lines */ }
-        });
+        // Events can arrive before start_capture resolves with this capture's
+        // generation (e.g. candump failing instantly), so they are queued until
+        // the generation is known; events from any other generation are dropped.
+        captureGeneration = null;
+        const early = [];
+        const route = (kind, p) => {
+            if (captureGeneration === null) { early.push([kind, p]); return; }
+            if (p.generation !== captureGeneration) return;
+            if (kind === 'frames') onCaptureFrames(p); else onCaptureStopped(p);
+        };
+        // Backend sends batches of candump -L lines (~every 50 ms)
+        captureUnlisten        = await listen('can_frames',      ev => route('frames',  ev?.payload || {}));
+        captureStoppedUnlisten = await listen('capture_stopped', ev => route('stopped', ev?.payload || {}));
 
-        captureStoppedUnlisten = await listen('capture_stopped', () => {
-            clearCaptureListeners();
-            captureRunning = false;
-            updateCaptureUI();
-            showMessage('Capture ended', 'info');
-        });
-
-        await invoke('start_capture', { iface });
+        const generation = await invoke('start_capture', { iface });
         captureRunning = true;
         updateCaptureUI();
         showMessage(`Capturing on ${iface}`, 'success');
+        captureGeneration = generation;
+        // replay a snapshot: route() may stop the capture (and re-queue nothing)
+        for (const [kind, p] of early.splice(0)) {
+            if (captureGeneration === null) break;
+            route(kind, p);
+        }
     } catch (err) {
         clearCaptureListeners();
+        captureGeneration = null;
         showMessage(`Capture failed: ${err}`, 'error');
+    } finally {
+        captureStarting = false;
+        captureBtn.disabled = false;
     }
 }
 
@@ -1472,13 +1752,17 @@ function clearCaptureListeners() {
 
 async function stopCapture() {
     if (!window.__TAURI__) return;
+    // Detach first: the backend flushes a final batch when candump is killed,
+    // and it must not land after the user has stopped (or cleared).
+    clearCaptureListeners();
+    captureRunning = false;
+    captureGeneration = null;
+    updateCaptureUI();
     try {
         const { invoke } = window.__TAURI__.core;
         await invoke('stop_capture');
     } catch { /* ignore */ }
-    clearCaptureListeners();
-    captureRunning = false;
-    updateCaptureUI();
+    flushLiveUpdate(true);
 }
 
 function updateCaptureUI() {
@@ -1487,25 +1771,52 @@ function updateCaptureUI() {
     captureIfaceSelect.disabled = captureRunning;
 }
 
+let liveDirtyIds = new Set();
+let liveLastGraph = 0;
+
 function appendLiveFrame(frame) {
-    canFrames.push(frame);
-    if (!canGroups.has(frame.id)) canGroups.set(frame.id, []);
-    canGroups.get(frame.id).push(frame);
+    framesFromText = false;
+    const isNewId = !canGroups.has(frame.id);
+    addFrame(frame);
+    liveDirtyIds.add(frame.id);
+    if (isNewId) liveDirtyIds.add('__new__');
 
     // Debounced UI refresh at ~10 Hz
-    if (!liveUpdateTimer) {
-        liveUpdateTimer = setTimeout(() => {
-            liveUpdateTimer = null;
-            canGroups.forEach((frames, id) => fieldAnalysisMap.set(id, detectChangingFields(frames)));
-            updateIdList();
-            updateFrameCount();
-            if (selectedId && canGroups.has(selectedId)) {
-                const activeTab = document.querySelector('.tab-btn.active')?.dataset.tab;
-                if (activeTab === 'hex')   renderHexDump();
-                if (activeTab === 'graph') renderGraph();
-                if (activeTab === 'stats') renderStats();
-                setSelectedIdTitle(selectedId);
-            }
-        }, 100);
+    if (!liveUpdateTimer) liveUpdateTimer = setTimeout(flushLiveUpdate, 100);
+}
+
+// Incremental refresh: only IDs that received frames get re-analysed, the
+// sidebar is patched in place, and the chart is redrawn at most once a second.
+function flushLiveUpdate(force = false) {
+    if (liveUpdateTimer) { clearTimeout(liveUpdateTimer); liveUpdateTimer = null; }
+    if (!liveDirtyIds.size && !force) return;
+    const structural = liveDirtyIds.has('__new__');
+    const editingLabel = document.activeElement?.classList?.contains('id-label-input');
+    for (const id of liveDirtyIds) if (id !== '__new__') refreshAnalysis(id);
+    if (structural && !editingLabel) updateIdList();
+    else patchIdListCounts([...liveDirtyIds].filter(id => id !== '__new__'));
+    liveDirtyIds.clear();
+    // a new ID arrived while a label was being edited: rebuild the sidebar once
+    // the edit finishes (after the label's own blur handler has committed it)
+    if (structural && editingLabel) {
+        document.activeElement.addEventListener('blur', () => setTimeout(updateIdList, 0), { once: true });
+    }
+    updateFrameCount();
+    if (!selectedId && canGroups.size) selectCanId(canGroups.keys().next().value);
+    if (selectedId && canGroups.has(selectedId)) {
+        const activeTab = document.querySelector('.tab-btn.active')?.dataset.tab;
+        if (activeTab === 'hex')   renderHexDump();
+        if (activeTab === 'stats') renderStats();
+        if (activeTab === 'graph' && (force || Date.now() - liveLastGraph > 1000)) { liveLastGraph = Date.now(); renderGraph(); }
+        setSelectedIdTitle(selectedId);
+    }
+}
+
+function patchIdListCounts(ids) {
+    for (const id of ids) {
+        const item = idList.querySelector(`.id-item[data-id="${id}"]`);
+        if (!item) continue;
+        item.querySelector('.id-count').textContent = `${canGroups.get(id).length} frames`;
+        item.querySelector('.id-stats').innerHTML = idStatsHtml(id);
     }
 }
