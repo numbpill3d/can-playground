@@ -230,7 +230,9 @@ test('DBC: re-import replaces same-named signals; unseen IDs attach when they ap
 test('sidebar duration is earliest to latest, even when the log goes backwards', () => {
     const a = loadApp();
     for (const l of ['(10.0) can0 123#00', '(2.0) can0 123#00', '(5.0) can0 123#00']) a.addFrame(a.parseLine(l));
-    assert.match(a.idStatsHtml('123'), /<span>8\.000s<\/span>/);
+    assert.match(a.idStatsHtml('123'), /<span class="id-dur">8\.000s<\/span>/);
+    // 3 frames over 8 s → 2 intervals → 0.25 Hz
+    assert.match(a.idStatsHtml('123'), /0\.25 Hz/);
 });
 
 test('bare ID#data lines are flagged as having synthetic timestamps', () => {
