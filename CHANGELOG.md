@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## v0.2.1 (2026-12-05)
 
 Second audit pass; details in [`docs/AUDIT-2026-12.md`](docs/AUDIT-2026-12.md#second-pass-after-v020) (#48–63).
 
