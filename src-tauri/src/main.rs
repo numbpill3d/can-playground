@@ -1,11 +1,45 @@
-
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Read};
 use std::process::{Child, Command, Stdio};
-use std::sync::Mutex;
+use std::sync::mpsc::{self, RecvTimeoutError};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 use tauri::{AppHandle, Emitter, State};
+
+/// Frames are forwarded to the UI in batches instead of one IPC event per
+/// frame: a busy 500 kbit/s bus can carry several thousand frames per second.
+const BATCH_INTERVAL: Duration = Duration::from_millis(50);
+const BATCH_MAX: usize = 2000;
 
 struct CaptureState {
     child: Option<Child>,
+}
+
+/// Each capture gets a generation number that is attached to its events, so a
+/// late event from a stopped capture can never be mistaken for the new one.
+static GENERATION: AtomicU64 = AtomicU64::new(0);
+
+#[derive(Clone, serde::Serialize)]
+struct FramesEvent {
+    generation: u64,
+    lines: Vec<String>,
+}
+
+#[derive(Clone, serde::Serialize)]
+struct StoppedEvent {
+    generation: u64,
+    error: Option<String>,
+}
+
+/// Interface names come from the UI, so only accept names that
+/// `get_can_interfaces` would report. This also guarantees the value can never
+/// be interpreted by candump as an option (e.g. `-f <file>`).
+fn validate_iface(iface: &str) -> Result<(), String> {
+    if iface == "any" || list_can_interfaces().iter().any(|i| i == iface) {
+        Ok(())
+    } else {
+        Err(format!("unknown CAN interface: {iface:?}"))
+    }
 }
 
 #[tauri::command]
@@ -13,37 +47,108 @@ fn start_capture(
     iface: String,
     app: AppHandle,
     state: State<'_, Mutex<CaptureState>>,
-) -> Result<(), String> {
+) -> Result<u64, String> {
+    validate_iface(&iface)?;
+
     let mut s = state.lock().map_err(|e| e.to_string())?;
-    if s.child.is_some() {
-        return Err("capture already running".into());
+    // The UI only asks to start when it believes nothing is running. A child
+    // that is still here is therefore orphaned (e.g. the page was reloaded
+    // mid-capture) or already exited; either way, replace it. Its late events
+    // carry an old generation number, so the UI ignores them.
+    if let Some(mut old) = s.child.take() {
+        let _ = old.kill();
+        let _ = old.wait();
     }
 
+    // -L: log-file format "(ts) iface ID#DATA", which the frontend parser reads.
+    // The default candump output ("vcan0  123   [4]  DE AD BE EF") is not
+    // parseable by the log importer.
     let mut child = Command::new("candump")
+        .arg("-L")
         .arg(&iface)
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
+        .stderr(Stdio::piped())
         .spawn()
-        .map_err(|e| format!("failed to start candump: {e}"))?;
+        .map_err(|e| format!("failed to start candump (is can-utils installed?): {e}"))?;
 
     let stdout = child.stdout.take().ok_or("no stdout")?;
+    let stderr = child.stderr.take().ok_or("no stderr")?;
     s.child = Some(child);
-    drop(s); // release lock before spawning thread
+    let generation = GENERATION.fetch_add(1, Ordering::SeqCst) + 1;
+    drop(s); // release lock before spawning threads
 
+    let frames_app = app.clone();
+    pump(
+        stdout,
+        stderr,
+        move |lines| {
+            let _ = frames_app.emit("can_frames", FramesEvent { generation, lines });
+        },
+        move |error| {
+            let _ = app.emit("capture_stopped", StoppedEvent { generation, error });
+        },
+    );
+
+    Ok(generation)
+}
+
+/// Reads a capture process's stdout line by line and hands lines to `on_batch`
+/// in batches (every BATCH_INTERVAL, or BATCH_MAX lines). When stdout closes,
+/// flushes the remainder and calls `on_stopped` with the process's stderr, if
+/// it wrote any. Runs on background threads; returns the batching thread.
+fn pump<O, E, B, S>(stdout: O, mut stderr: E, mut on_batch: B, on_stopped: S) -> std::thread::JoinHandle<()>
+where
+    O: Read + Send + 'static,
+    E: Read + Send + 'static,
+    B: FnMut(Vec<String>) + Send + 'static,
+    S: FnOnce(Option<String>) + Send + 'static,
+{
+    let err_buf = Arc::new(Mutex::new(String::new()));
+    let err_reader = {
+        let err_buf = Arc::clone(&err_buf);
+        std::thread::spawn(move || {
+            let mut text = String::new();
+            let _ = stderr.read_to_string(&mut text);
+            if let Ok(mut b) = err_buf.lock() {
+                *b = text;
+            }
+        })
+    };
+
+    let (tx, rx) = mpsc::channel::<String>();
     std::thread::spawn(move || {
-        let reader = BufReader::new(stdout);
-        for line in reader.lines() {
-            match line {
-                Ok(l) if !l.trim().is_empty() => {
-                    let _ = app.emit("can_frame", l.trim().to_string());
-                }
-                _ => break,
+        for line in BufReader::new(stdout).lines() {
+            let Ok(l) = line else { break };
+            let l = l.trim();
+            if !l.is_empty() && tx.send(l.to_string()).is_err() {
+                break;
             }
         }
-        let _ = app.emit("capture_stopped", ());
     });
 
-    Ok(())
+    std::thread::spawn(move || {
+        let mut batch: Vec<String> = Vec::new();
+        let mut last_flush = Instant::now();
+        loop {
+            match rx.recv_timeout(BATCH_INTERVAL) {
+                Ok(line) => batch.push(line),
+                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => break,
+            }
+            if !batch.is_empty()
+                && (batch.len() >= BATCH_MAX || last_flush.elapsed() >= BATCH_INTERVAL)
+            {
+                on_batch(std::mem::take(&mut batch));
+                last_flush = Instant::now();
+            }
+        }
+        if !batch.is_empty() {
+            on_batch(batch);
+        }
+        let _ = err_reader.join();
+        let err = err_buf.lock().map(|b| b.trim().to_string()).unwrap_or_default();
+        on_stopped(if err.is_empty() { None } else { Some(err) });
+    })
 }
 
 #[tauri::command]
@@ -56,23 +161,26 @@ fn stop_capture(state: State<'_, Mutex<CaptureState>>) -> Result<(), String> {
     Ok(())
 }
 
-// Detect available CAN interfaces by reading /sys/class/net and checking ARPHRD_CAN = 280
-#[tauri::command]
-fn get_can_interfaces() -> Vec<String> {
+/// Detect CAN interfaces by reading /sys/class/net and checking ARPHRD_CAN = 280.
+fn list_can_interfaces() -> Vec<String> {
     let Ok(entries) = std::fs::read_dir("/sys/class/net") else {
         return vec![];
     };
     let mut ifaces: Vec<String> = entries
         .filter_map(|e| {
-            let entry = e.ok()?;
-            let name = entry.file_name().to_string_lossy().to_string();
-            let type_path = format!("/sys/class/net/{}/type", name);
-            let type_val = std::fs::read_to_string(type_path).ok()?;
-            if type_val.trim() == "280" { Some(name) } else { None }
+            let name = e.ok()?.file_name().to_string_lossy().to_string();
+            let type_val = std::fs::read_to_string(format!("/sys/class/net/{name}/type")).ok()?;
+            (type_val.trim() == "280").then_some(name)
         })
         .collect();
     ifaces.sort();
-    // Always include "any" (captures from all interfaces)
+    ifaces
+}
+
+#[tauri::command]
+fn get_can_interfaces() -> Vec<String> {
+    let mut ifaces = list_can_interfaces();
+    // "any" captures from all CAN interfaces
     ifaces.insert(0, "any".to_string());
     ifaces
 }
@@ -87,4 +195,68 @@ fn main() {
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::mpsc::channel;
+
+    fn run(script: &str) -> (Vec<Vec<String>>, Option<String>) {
+        let mut child = Command::new("sh")
+            .args(["-c", script])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let (btx, brx) = channel();
+        let (stx, srx) = channel();
+        pump(
+            child.stdout.take().unwrap(),
+            child.stderr.take().unwrap(),
+            move |b| btx.send(b).unwrap(),
+            move |e| stx.send(e).unwrap(),
+        )
+        .join()
+        .unwrap();
+        let _ = child.wait();
+        (brx.try_iter().collect(), srx.recv().unwrap())
+    }
+
+    #[test]
+    fn forwards_all_lines_in_order_and_skips_blanks() {
+        let (batches, err) = run("printf '(1.0) vcan0 123#AA\\n\\n  (2.0) vcan0 124#BB  \\n'");
+        let lines: Vec<String> = batches.concat();
+        assert_eq!(lines, vec!["(1.0) vcan0 123#AA", "(2.0) vcan0 124#BB"]);
+        assert_eq!(err, None);
+    }
+
+    #[test]
+    fn reports_stderr_when_process_fails() {
+        let (batches, err) = run("echo 'SIOCGIFINDEX: No such device' >&2; exit 1");
+        assert!(batches.is_empty());
+        assert_eq!(err.as_deref(), Some("SIOCGIFINDEX: No such device"));
+    }
+
+    #[test]
+    fn caps_batch_size_under_load() {
+        let (batches, _) = run("i=0; while [ $i -lt 5000 ]; do echo \"(1.0) vcan0 123#AA\"; i=$((i+1)); done");
+        assert_eq!(batches.iter().map(Vec::len).sum::<usize>(), 5000);
+        assert!(batches.iter().all(|b| b.len() <= BATCH_MAX));
+    }
+
+    #[test]
+    fn rejects_unknown_and_option_like_interfaces() {
+        assert!(validate_iface("any").is_ok());
+        assert!(validate_iface("-f/tmp/x").is_err());
+        assert!(validate_iface("definitely-not-a-can-iface").is_err());
+    }
+
+    #[test]
+    fn events_serialize_with_expected_field_names() {
+        let v = serde_json::to_value(FramesEvent { generation: 3, lines: vec!["x".into()] }).unwrap();
+        assert_eq!(v, serde_json::json!({ "generation": 3, "lines": ["x"] }));
+        let v = serde_json::to_value(StoppedEvent { generation: 3, error: None }).unwrap();
+        assert_eq!(v, serde_json::json!({ "generation": 3, "error": null }));
+    }
 }
