@@ -32,7 +32,7 @@
     --bit-missing:   #1a1a1c;
     --bit-sep:       #2a2a2d;
     --bit-label:     #9a9a9a;
-    --bit-num:       #55555a;
+    --bit-num:       #8a8a8f;
 }
 [data-theme="light"] {
     --bg-primary:    #ffffff;
@@ -63,7 +63,7 @@
     --bit-missing:   #dcdcdf;
     --bit-sep:       #cfcfd3;
     --bit-label:     #555558;
-    --bit-num:       #a5a5aa;
+    --bit-num:       #6b6b70;
 }
 
 /* ── Reset & Base ────────────────────────────────────────────────────────── */
@@ -271,9 +271,9 @@ body {
     text-overflow: ellipsis;
     white-space: nowrap;
 }
-.id-label-placeholder { color: var(--border); font-style: italic; }
+.id-label-placeholder { color: var(--text-secondary); font-style: italic; opacity: 0.85; }
 .id-item.selected .id-label-text { color: rgba(255,255,255,0.6); }
-.id-item.selected .id-label-placeholder { color: rgba(255,255,255,0.25); }
+.id-item.selected .id-label-placeholder { color: rgba(255,255,255,0.85); }
 .id-label-input {
     width: 100%;
     padding: 0.15rem 0.3rem;
