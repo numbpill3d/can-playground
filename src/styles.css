@@ -323,6 +323,8 @@ body {
 .byte-cell { cursor: default; position: relative; }
 .hex-row { height: 38px; }
 .hex-row:hover td { background: rgba(255,255,255,0.03); }
+.hex-row.kbd-current td { box-shadow: inset 0 1px 0 var(--accent), inset 0 -1px 0 var(--accent); }
+.hex-row.kbd-current td.col-idx { box-shadow: inset 3px 0 0 var(--accent), inset 0 1px 0 var(--accent), inset 0 -1px 0 var(--accent); }
 .vs-spacer td { padding: 0 !important; border: none !important; }
 .byte-missing { color: var(--text-secondary); padding: 0.3rem 0.5rem; }
 .cell-inner { display: flex; flex-direction: column; align-items: center; padding: 0.28rem 0.4rem; gap: 1px; }

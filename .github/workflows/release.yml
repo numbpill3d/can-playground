@@ -48,7 +48,7 @@ jobs:
           APPIMAGE_EXTRACT_AND_RUN: "1"
         run: |
           npm ci
-          npx tauri build --bundles deb,rpm,appimage
+          npx tauri build --bundles deb,rpm,appimage -- --locked   # build from the committed Cargo.lock
           grep -q '"core:default"' gen/schemas/capabilities.json
 
       - name: Collect artifacts and checksums

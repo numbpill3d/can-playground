@@ -32,7 +32,9 @@ function loadApp() {
     vm.createContext(sandbox);
     vm.runInContext(source + `;Object.assign(globalThis, { parseLine, parseDBC, decodeSignal,
         decodeSignalMux, signalBitPositions, escapeHtml, sanitizeAnnotation, normalizeId, normalizeKey,
-        isHeaderLine, bitRangeText, timeOrdered, alignedSampleIndices, formatTimeTick });`, sandbox);
+        isHeaderLine, bitRangeText, timeOrdered, alignedSampleIndices, formatTimeTick,
+        addFrame, applyDBC, idStatsHtml, parseFrameFilter, applyFilter,
+        state: () => ({ annotations, pendingSignals, canGroups }) });`, sandbox);
     return sandbox;
 }
 
@@ -55,10 +57,43 @@ test('Vector .asc standard and extended (x suffix) IDs', () => {
     assert.equal(e.id, '18FEF100');
 });
 
-test('PCAN .trc v1.1 and v2 normalise IDs and convert ms to s', () => {
+test('PCAN .trc v1.1 normalises IDs and converts ms to s', () => {
     const f = app.parseLine('      1)          2.5  Rx      00C9  8  8E 0C 55 00 00 00 00 EF');
     assert.equal(f.id, '0C9'); assert.equal(f.timestamp, 0.0025);
-    assert.equal(app.parseLine('      1)       12.0 DT 0123 2  AB CD').id, '123');
+});
+
+// Fixtures: python-can's TRC/ASC writers (v1.0, v2.1, ASC) and lines written
+// to PEAK's layouts that python-can's reader accepts (v1.1, v1.3, v2.0).
+// `npm run crosscheck` compares every fixture with python-can's reader.
+const fixture = name => readFileSync(new URL(`./fixtures/${name}`, import.meta.url), 'utf8')
+    .split('\n').map(l => l.trim()).filter(l => l && !app.isHeaderLine(l)).map(l => app.parseLine(l));
+const frames = name => fixture(name).filter(Boolean)
+    .map(f => `${f.id}@${Math.round(f.timestamp * 1e4)}:${arr(f.payload).map(b => b.toString(16).padStart(2, '0')).join('')}`);
+const COMMON = ['0C9@0:8e0c5500000000ef', '18FEF100@100:ff0000ff'];
+const FD12 = '456@300:000102030405060708090a0b';
+const TX = '7E8@405:0201';
+
+test('PCAN .trc: every layout version, RTR/status/error lines skipped', () => {
+    assert.deepEqual(frames('pcan_v1_0.trc'), COMMON);
+    assert.deepEqual(frames('pcan_v1_1.trc'), [...COMMON, TX]);
+    assert.deepEqual(frames('pcan_v1_3.trc'), [...COMMON, TX]);
+    assert.deepEqual(frames('pcan_v2_0.trc'), [...COMMON, FD12, TX]);   // length column = bytes
+    assert.deepEqual(frames('pcan_v2_1.trc'), [...COMMON, FD12]);       // length column = DLC 9
+    // v1.2 (bus column, no reserved column): written to PEAK's spec only;
+    // python-can's reader has no v1.2 mode, so it isn't cross-checked.
+    const v12 = app.parseLine('     1)        10.0 1  Rx    18FEF100  4  FF 00 00 FF');
+    assert.equal(v12.id, '18FEF100'); assert.deepEqual(arr(v12.payload), [0xFF, 0, 0, 0xFF]);
+    for (const name of ['pcan_v1_1.trc', 'pcan_v1_3.trc', 'pcan_v2_0.trc', 'pcan_v2_1.trc'])
+        assert.ok(fixture(name).includes(null), `${name} has skipped lines`);
+});
+
+test('Vector .asc: classic, extended, CAN FD; remote and error frames skipped', () => {
+    assert.deepEqual(frames('vector.asc').map(s => s.replace(/@\d+/, '')),
+        ['0C9:8e0c5500000000ef', '18FEF100:ff0000ff', '456:000102030405060708090a0b']);
+    assert.equal(fixture('vector.asc').filter(f => f === null).length, 2);
+    // trailing Vector fields after the data bytes are not payload
+    assert.equal(app.parseLine('0.1 1  C9  Rx  d 2 AA BB  Length = 228000 BitCount = 118 ID = 201').dlc, 2);
+    assert.throws(() => app.parseLine('0.1 1  C9  Rx  d 4 AA BB'), /short payload/);
 });
 
 test('rejects incomplete or oversized payloads', () => {
@@ -175,4 +210,40 @@ test('graph helpers: time ordering, aligned min/max sampling, tick precision', (
     const ticks = [{ value: 47.10 }, { value: 47.12 }];
     assert.equal(app.formatTimeTick(47.12, ticks), '47.12');
     assert.equal(app.formatTimeTick(10, [{ value: 0 }, { value: 10 }]), '10');
+});
+
+test('DBC: re-import replaces same-named signals; unseen IDs attach when they appear', () => {
+    const a = loadApp();
+    const dbc = a.parseDBC('BO_ 201 A: 8 X\n SG_ S1 : 0|8@1+ (1,0) [0|0] "" X\nBO_ 1264 B: 8 X\n SG_ S2 : 0|8@1+ (1,0) [0|0] "" X\n');
+    a.addFrame(a.parseLine('(1.0) can0 0C9#01'));
+    let r = a.applyDBC(dbc);
+    assert.equal(r.matched, 1); assert.equal(r.pending, 1);
+    r = a.applyDBC(dbc);                                    // same DBC again
+    assert.equal(r.replaced, 1);
+    assert.deepEqual(arr(a.state().annotations.get('0C9').map(x => x.name)), ['S1']);
+    assert.equal(a.state().annotations.has('4F0'), false);
+    a.addFrame(a.parseLine('(2.0) can0 4F0#02'));           // ID first seen (e.g. live capture)
+    assert.deepEqual(arr(a.state().annotations.get('4F0').map(x => x.name)), ['S2']);
+    assert.equal(a.state().pendingSignals.size, 0);
+});
+
+test('sidebar duration is earliest to latest, even when the log goes backwards', () => {
+    const a = loadApp();
+    for (const l of ['(10.0) can0 123#00', '(2.0) can0 123#00', '(5.0) can0 123#00']) a.addFrame(a.parseLine(l));
+    assert.match(a.idStatsHtml('123'), /<span>8\.000s<\/span>/);
+});
+
+test('bare ID#data lines are flagged as having synthetic timestamps', () => {
+    assert.equal(app.parseLine('123#AA', 7).syntheticTime, true);
+    assert.equal(app.parseLine('(1.0) can0 123#AA').syntheticTime, undefined);
+});
+
+test('frame filter reports conditions it does not understand', () => {
+    const c = app.parseFrameFilter('B0>0x80 B1=5');
+    assert.equal(c.length, 1);
+    assert.deepEqual(arr(c.invalid), ['B1=5']);
+    assert.equal(app.parseFrameFilter('  '), null);
+    const fr = [{ payload: [0x90] }, { payload: [0x10] }];
+    assert.equal(app.applyFilter(fr, c).length, 1);
+    assert.equal(app.applyFilter(fr, app.parseFrameFilter('nonsense')).length, 2);   // nothing valid: no filtering
 });

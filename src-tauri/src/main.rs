@@ -4,7 +4,7 @@ use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use tauri::{AppHandle, Emitter, State};
+use tauri::{AppHandle, Emitter, Manager, State};
 
 /// Frames are forwarded to the UI in batches instead of one IPC event per
 /// frame: a busy 500 kbit/s bus can carry several thousand frames per second.
@@ -35,6 +35,11 @@ struct StoppedEvent {
 /// `get_can_interfaces` would report. This also guarantees the value can never
 /// be interpreted by candump as an option (e.g. `-f <file>`).
 fn validate_iface(iface: &str) -> Result<(), String> {
+    // Never pass something candump's option parser would take as an option,
+    // even if such an interface name were to exist.
+    if iface.starts_with('-') {
+        return Err(format!("invalid CAN interface name: {iface:?}"));
+    }
     if iface == "any" || list_can_interfaces().iter().any(|i| i == iface) {
         Ok(())
     } else {
@@ -55,10 +60,7 @@ fn start_capture(
     // that is still here is therefore orphaned (e.g. the page was reloaded
     // mid-capture) or already exited; either way, replace it. Its late events
     // carry an old generation number, so the UI ignores them.
-    if let Some(mut old) = s.child.take() {
-        let _ = old.kill();
-        let _ = old.wait();
-    }
+    kill_child(&mut s);
 
     // -L: log-file format "(ts) iface ID#DATA", which the frontend parser reads.
     // The default candump output ("vcan0  123   [4]  DE AD BE EF") is not
@@ -117,11 +119,22 @@ where
 
     let (tx, rx) = mpsc::channel::<String>();
     std::thread::spawn(move || {
-        for line in BufReader::new(stdout).lines() {
-            let Ok(l) = line else { break };
-            let l = l.trim();
-            if !l.is_empty() && tx.send(l.to_string()).is_err() {
-                break;
+        // read_until + lossy decoding rather than lines(): lines() ends the
+        // loop on the first non-UTF-8 byte, which would stop draining stdout
+        // while candump keeps running and blocks on a full pipe.
+        let mut reader = BufReader::new(stdout);
+        let mut buf = Vec::new();
+        loop {
+            buf.clear();
+            match reader.read_until(b'\n', &mut buf) {
+                Ok(0) | Err(_) => break,
+                Ok(_) => {
+                    let line = String::from_utf8_lossy(&buf);
+                    let l = line.trim();
+                    if !l.is_empty() && tx.send(l.to_string()).is_err() {
+                        break;
+                    }
+                }
             }
         }
     });
@@ -154,11 +167,15 @@ where
 #[tauri::command]
 fn stop_capture(state: State<'_, Mutex<CaptureState>>) -> Result<(), String> {
     let mut s = state.lock().map_err(|e| e.to_string())?;
+    kill_child(&mut s);
+    Ok(())
+}
+
+fn kill_child(s: &mut CaptureState) {
     if let Some(mut child) = s.child.take() {
         let _ = child.kill();
         let _ = child.wait();
     }
-    Ok(())
 }
 
 /// Detect CAN interfaces by reading /sys/class/net and checking ARPHRD_CAN = 280.
@@ -193,8 +210,18 @@ fn main() {
             stop_capture,
             get_can_interfaces
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running tauri application");
+        .build(tauri::generate_context!())
+        .expect("error while building tauri application")
+        .run(|app, event| {
+            // std's Child is not killed on drop: without this, closing the
+            // window mid-capture left candump running, on a quiet bus until
+            // its next write hit the closed pipe.
+            if let tauri::RunEvent::Exit = event {
+                if let Ok(mut s) = app.state::<Mutex<CaptureState>>().lock() {
+                    kill_child(&mut s);
+                }
+            }
+        });
 }
 
 #[cfg(test)]
@@ -246,9 +273,29 @@ mod tests {
     }
 
     #[test]
+    fn keeps_reading_after_invalid_utf8() {
+        let (batches, _) = run("printf '(1.0) vcan0 123#AA\\n\\377\\376 junk\\n(2.0) vcan0 124#BB\\n'");
+        let lines: Vec<String> = batches.concat();
+        assert_eq!(lines.len(), 3);
+        assert_eq!(lines[0], "(1.0) vcan0 123#AA");
+        assert_eq!(lines[2], "(2.0) vcan0 124#BB");
+    }
+
+    #[test]
+    fn kill_child_reaps_the_process() {
+        let child = Command::new("sleep").arg("30").spawn().unwrap();
+        let pid = child.id();
+        let mut s = CaptureState { child: Some(child) };
+        kill_child(&mut s);
+        assert!(s.child.is_none());
+        assert!(!std::path::Path::new(&format!("/proc/{pid}")).exists());
+    }
+
+    #[test]
     fn rejects_unknown_and_option_like_interfaces() {
         assert!(validate_iface("any").is_ok());
         assert!(validate_iface("-f/tmp/x").is_err());
+        assert!(validate_iface("-").is_err());
         assert!(validate_iface("definitely-not-a-can-iface").is_err());
     }
 
