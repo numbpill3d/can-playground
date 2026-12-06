@@ -94,7 +94,7 @@ body {
     z-index: 50;
 }
 .brand { display: flex; align-items: center; gap: 0.5rem; font-weight: 700; font-size: 0.92rem; letter-spacing: 0.02em; white-space: nowrap; }
-.brand-mark { width: 12px; height: 12px; background: var(--accent); transform: rotate(45deg); box-shadow: 0 0 10px var(--accent); }
+.brand-mark { width: 12px; height: 12px; background: var(--accent); transform: rotate(45deg); }
 .menubar { display: flex; align-items: stretch; height: 100%; }
 .menu { position: relative; display: flex; }
 .menu-btn {
@@ -138,7 +138,7 @@ body {
     white-space: nowrap;
 }
 .capture-indicator[hidden] { display: none; }
-.rec-dot { width: 9px; height: 9px; border-radius: 50%; background: var(--accent); box-shadow: 0 0 8px var(--accent); animation: rec-pulse 1.2s ease-in-out infinite; }
+.rec-dot { width: 9px; height: 9px; border-radius: 50%; background: var(--accent); animation: rec-pulse 1.2s ease-in-out infinite; }
 .rec-label { font-weight: 800; color: var(--accent-text); letter-spacing: 0.08em; }
 @keyframes rec-pulse { 50% { opacity: 0.25; } }
 @media (prefers-reduced-motion: reduce) { .rec-dot { animation: none; } }
@@ -823,7 +823,7 @@ body.hex-compact .col-byte { min-width: 3.4rem; }
 .toast {
     display: flex; align-items: flex-start; gap: 0.6rem; padding: 0.6rem 0.75rem;
     background: var(--tt-bg); color: #f1f1f1; border: 1px solid var(--border-strong);
-    border-left: 4px solid var(--text-secondary); border-radius: 6px; font-size: 0.84rem;
+    border-left: 4px solid var(--text-secondary); border-radius: 0; font-size: 0.84rem;
     box-shadow: 0 8px 24px rgba(0,0,0,0.55); animation: toast-in 0.16s ease-out;
 }
 .toast-icon { font-weight: 800; width: 1rem; text-align: center; flex-shrink: 0; }
