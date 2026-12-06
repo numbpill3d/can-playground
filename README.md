@@ -17,18 +17,18 @@ Pre-built x86_64 binaries are on the [releases page](https://github.com/numbpill
 
 **.deb**: Debian / Ubuntu / Mint / Kali
 ```bash
-sudo apt install ./CAN.Frame.Playground_0.2.1_amd64.deb
+sudo apt install ./CAN.Frame.Playground_0.2.2_amd64.deb
 ```
 
 **.rpm**: Fedora / RHEL / openSUSE
 ```bash
-sudo rpm -i CAN.Frame.Playground-0.2.1-1.x86_64.rpm
+sudo rpm -i CAN.Frame.Playground-0.2.2-1.x86_64.rpm
 ```
 
 **.AppImage**: any Linux distro, no install needed
 ```bash
-chmod +x CAN.Frame.Playground_0.2.1_amd64.AppImage
-./CAN.Frame.Playground_0.2.1_amd64.AppImage
+chmod +x CAN.Frame.Playground_0.2.2_amd64.AppImage
+./CAN.Frame.Playground_0.2.2_amd64.AppImage
 ```
 
 > **Live capture** needs `candump` from can-utils: `sudo apt install can-utils` (Debian/Ubuntu), `sudo dnf install can-utils` (Fedora), or the AUR package `can-utils-git` (Arch).

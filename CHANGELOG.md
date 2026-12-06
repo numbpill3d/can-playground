@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## v0.2.2 (2026-12-06)
 
 ### Added
 - **Menu bar** (File, Edit, View, Capture, Tools, Help) replacing the row of header buttons; keyboard-operable.

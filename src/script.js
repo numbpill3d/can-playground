@@ -1,7 +1,7 @@
 // CAN Frame Playground
 
 // Shown in Help → About. A test keeps it equal to package.json's version.
-const APP_VERSION = '0.2.1';
+const APP_VERSION = '0.2.2';
 
 // ── Globals ───────────────────────────────────────────────────────────────────
 let canFrames = [];
