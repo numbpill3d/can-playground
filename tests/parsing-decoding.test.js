@@ -79,6 +79,10 @@ test('PCAN .trc: every layout version, RTR/status/error lines skipped', () => {
     assert.deepEqual(frames('pcan_v1_3.trc'), [...COMMON, TX]);
     assert.deepEqual(frames('pcan_v2_0.trc'), [...COMMON, FD12, TX]);   // length column = bytes
     assert.deepEqual(frames('pcan_v2_1.trc'), [...COMMON, FD12]);       // length column = DLC 9
+    // v1.2 (bus column, no reserved column): written to PEAK's spec only;
+    // python-can's reader has no v1.2 mode, so it isn't cross-checked.
+    const v12 = app.parseLine('     1)        10.0 1  Rx    18FEF100  4  FF 00 00 FF');
+    assert.equal(v12.id, '18FEF100'); assert.deepEqual(arr(v12.payload), [0xFF, 0, 0, 0xFF]);
     for (const name of ['pcan_v1_1.trc', 'pcan_v1_3.trc', 'pcan_v2_0.trc', 'pcan_v2_1.trc'])
         assert.ok(fixture(name).includes(null), `${name} has skipped lines`);
 });

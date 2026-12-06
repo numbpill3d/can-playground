@@ -5,7 +5,7 @@
 Second audit pass; details in [`docs/AUDIT-2026-12.md`](docs/AUDIT-2026-12.md#second-pass-after-v020) (#48–63).
 
 ### Fixed
-- **PCAN .trc v2.x files did not parse** (nor v1.0, v1.2, v1.3): only v1.1 worked. Every layout from v1.0 to v2.1 is now read, including CAN FD; RTR, status and error lines are skipped. Cross-checked against python-can.
+- **PCAN .trc v2.x files did not parse** (nor v1.0, v1.2, v1.3): only v1.1 worked. Every layout from v1.0 to v2.1 is now read, including CAN FD; RTR, status and error lines are skipped. Cross-checked against python-can (v1.2, which python-can doesn't read, follows PEAK's spec).
 - Vector .asc `CANFD` lines are parsed; remote frames and `ErrorFrame` lines are skipped instead of counted as errors; the payload length follows the DLC.
 - Importing the same DBC or signals file twice no longer duplicates signals.
 - A DBC imported before or during live capture attaches to IDs as they appear.
