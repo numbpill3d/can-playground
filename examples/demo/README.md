@@ -53,4 +53,6 @@ python3 examples/demo/generate_demo.py --stress 1000000 -o /tmp/stress   # 1M-fr
 frame with the app's decoder and checks each value against `ground_truth.csv`
 to within half a quantisation step. The decoder was also cross-checked against
 [cantools](https://github.com/cantools/cantools): it matched all 120,780
-signal values with 0 mismatches.
+signal values with 0 mismatches. The `.asc` and `.trc` versions are read by
+[python-can](https://github.com/hardbyte/python-can) and the app with
+identical results (`npm run crosscheck` runs both checks).

@@ -6,7 +6,7 @@ It is deliberately **passive**: it reads logs and listens on an interface, and i
 
 > Want to try it without a car or CAN hardware? `examples/demo/` has a synthetic 90-second bench drive with a matching DBC. See [Try it in 2 minutes](#try-it-in-2-minutes).
 
-<img width="1204" height="800" alt="canplkayround3" src="https://github.com/user-attachments/assets/a91d967a-691b-4b14-bd5d-86bc34e4749c" />
+<img width="1204" height="800" alt="CAN Frame Playground: CAN ID sidebar, hex dump with change highlighting, and the analysis tabs" src="https://github.com/user-attachments/assets/a91d967a-691b-4b14-bd5d-86bc34e4749c" />
 
 
 ---
@@ -48,30 +48,31 @@ The demo data is synthetic: a made-up bench network, not a real vehicle. See [`e
 ## Features
 
 ### Analysis Views
-- **Hex Dump** — frame-by-frame byte table with delta/baseline change highlighting, signal overlay coloring, per-cell tooltips (hex, dec, bin, delta), virtual scroll for smooth handling of 100k+ frame logs, and keyboard arrow-key frame navigation
+- **Hex Dump** — frame-by-frame byte table with delta/baseline change highlighting, signal overlay coloring, per-cell tooltips (hex, dec, bin, delta), virtual scroll for smooth handling of 100k+ frame logs, and keyboard arrow-key frame navigation with a highlighted current row
 - **Delta Graph** — Chart.js line plot on a real time axis with scroll-wheel zoom and drag-pan; modes: byte values, decoded signals, message rate (inter-frame interval); toggle delta mode, hide static bytes; **Compare IDs** overlays multiple CAN IDs on the same graph; long captures are downsampled for drawing (per-bucket min/max, so spikes are kept)
 - **Bit Map** — canvas-rendered bit-level timeline across all frames; static bits are muted, toggling bits are colored per byte; styled hover tooltip shows frame, byte, bit, value, and toggle status; auto-subsamples large logs
-- **Stats** — per-byte table: min, max, mean, stdev, unique value count, change rate, inline range bar; timing section: avg rate (Hz), min/max/avg interval, total span
+- **Stats** — per-byte table: min, max, mean, stdev, unique value count, change rate, inline range bar; timing section: avg rate (Hz), min/max/avg interval, total span (computed in time order; not shown for bare `ID#data` input, which has no timestamps)
 - **Annotations** — define signals with start bit, length, byte order (Intel LE / Motorola BE), type, scale, offset, unit; decoded value from latest frame shown live; delete per signal. Start bits follow the DBC convention: Intel = LSB position, Motorola = MSB position (sawtooth numbering)
 
 ### Input & Import
 - **candump `-L` format**: `(1720000000.123456) can0 123#AABBCCDDEEFF0011`, including 29-bit IDs and CAN FD (`##`) lines; remote frames (`#R`) are skipped
-- **Simple format**: `123#AABBCCDDEEFF0011` (sequential synthetic timestamps assigned automatically)
-- **Vector .asc**: `0.000000  1  123  Rx  d 8 AA BB CC DD EE FF 00 11` (extended IDs with the `x` suffix are supported)
-- **PCAN .trc**: `1)  0.0000 Rx  0123  8  AA BB CC DD EE FF 00 11` (v1.1 and v2.x)
+- **Simple format**: `123#AABBCCDDEEFF0011`. It has no timestamps, so 1 ms per line is assigned for ordering and the Stats tab doesn't show rates for it
+- **Vector .asc**: `0.000000  1  123  Rx  d 8 AA BB CC DD EE FF 00 11`, including extended IDs (`x` suffix) and `CANFD` lines; remote and error frames are skipped
+- **PCAN .trc**: every layout version, v1.0 to v2.1, e.g. `1)  0.0000 Rx  0123  8  AA BB …` (v1.1) or `1  0.000 DT 1 0123 Rx -  8  AA BB …` (v2.1), including CAN FD; remote, status and error lines are skipped
+- The `.trc` and `.asc` parsers are cross-checked against [python-can](https://github.com/hardbyte/python-can)'s readers in CI (`npm run crosscheck`): fixtures for each layout plus the demo log in both formats, 67,698 frames, no differences
 - **Open File** — load any log file via button or drag-and-drop onto the textarea
-- **DBC import** — import `.dbc` files to auto-annotate all matching IDs: Intel and Motorola byte order, signed/unsigned, factor/offset, 29-bit IDs, and simple multiplexing (`M` / `mN`). Not yet supported: value tables (`VAL_`), float signals (`SIG_VALTYPE_`), extended multiplexing, signals wider than 53 bits. The decoder agrees with [cantools](https://github.com/cantools/cantools) on every signal value in the demo dataset; CI runs that cross-check (`npm run crosscheck`)
-- **Import Signals** — import a previously exported signals JSON to restore annotations without a full session
+- **DBC import** — import `.dbc` files to auto-annotate all matching IDs (IDs that aren't in the log yet get their signals when they first appear, e.g. during live capture; importing again replaces same-named signals instead of duplicating them): Intel and Motorola byte order, signed/unsigned, factor/offset, 29-bit IDs, and simple multiplexing (`M` / `mN`). Not yet supported: value tables (`VAL_`), float signals (`SIG_VALTYPE_`), extended multiplexing, signals wider than 53 bits. The decoder agrees with [cantools](https://github.com/cantools/cantools) on every signal value in the demo dataset; CI runs that cross-check (`npm run crosscheck`)
+- **Import Signals** — import a previously exported signals JSON to restore annotations without a full session (same-named signals are replaced)
 
 ### Live Capture
 - Pick a detected SocketCAN interface (`can0`, `vcan0`, …) or `any`
 - Frames reach the UI in batches every ~50 ms. The sidebar, hex dump and stats refresh about 10× per second and the graph about once per second; Bit Map and Annotations update when you switch to them or select an ID
 - The interface list is re-read each time you open the dropdown, so a `vcan0` created after launch shows up
-- Runs `candump -L <iface>` (from `can-utils`); candump errors such as a missing interface are shown in the status bar
+- Runs `candump -L <iface>` (from `can-utils`); candump errors such as a missing interface are shown in the status bar. candump is stopped when you stop capture, start a new one, parse or load another log, or close the app
 - Listen-only: nothing is transmitted
 
 ### Hex Dump Tools
-- **Frame filter** — filter displayed rows by byte conditions: `B0>0x80`, `B2==0xFF`, `B1!=0x00`, space-separated or `&&`
+- **Frame filter** — filter displayed rows by byte conditions: `B0>0x80`, `B2==0xFF`, `B1!=0x00`, space-separated or `&&`; a condition it can't read is shown next to the filter instead of being ignored
 - **Right-click copy** — copy any frame row as: candump line, hex string, Python bytes literal, C array, or CSV
 - **Signal overlay** — colored badges in column headers and bottom borders on cells where an annotation covers that byte
 - **Highlight modes** — delta from previous frame, relative to baseline (frame 0), or none
@@ -107,7 +108,8 @@ The demo data is synthetic: a made-up bench network, not a real vehicle. See [`e
 # install js deps (tauri cli)
 npm install
 
-# run in dev mode (hot-reloads frontend on file changes)
+# run in dev mode (Rust changes rebuild automatically; reload the window
+# to pick up frontend changes)
 npm run tauri dev
 
 # production build
@@ -117,7 +119,8 @@ npm run tauri build
 npm test
 cargo test
 
-# optional: compare the decoder with cantools (pip install cantools)
+# optional: compare the DBC decoder with cantools and the .trc/.asc parsers
+# with python-can (pip install cantools python-can)
 npm run crosscheck
 ```
 
@@ -137,7 +140,7 @@ can-playground/
 │   ├── styles.css
 │   └── vendor/             # bundled Chart.js, Hammer.js, zoom plugin (see vendor/README.md)
 ├── examples/demo/          # synthetic dataset, generator, DBC, vcan replay script
-├── tests/                  # node --test suites
+├── tests/                  # node --test suites, cross-checks, format fixtures
 ├── docs/                   # audit reports
 ├── capabilities/
 │   └── default.json        # Tauri permissions (must sit next to Cargo.toml to be loaded)
@@ -182,7 +185,7 @@ To try it without hardware, replay the demo log onto a virtual interface:
 sudo modprobe vcan && sudo ip link add dev vcan0 type vcan && sudo ip link set up vcan0
 examples/demo/replay.sh        # loops the synthetic log onto vcan0 in real time
 ```
-Clear the loaded log before capturing, and import a DBC after live frames have arrived (it attaches only to IDs already seen).
+Clear the loaded log before capturing, or the captured frames are added to it. You can import the DBC before or during capture: signals attach to each ID as it appears.
 
 ### Filtering frames
 in the **Hex Dump** tab, type conditions in the filter bar:

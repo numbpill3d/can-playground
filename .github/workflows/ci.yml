@@ -23,9 +23,9 @@ jobs:
       - name: JS tests (parsers, DBC decoding, escaping, capture events, demo ground truth)
         run: npm test
 
-      - name: Cross-check the DBC decoder against cantools
+      - name: Cross-check the DBC decoder (cantools) and the .trc/.asc parsers (python-can)
         run: |
-          python3 -m pip install --user cantools
+          python3 -m pip install --user cantools python-can
           npm run crosscheck
 
       - name: Tauri capabilities are wired up (live capture needs event permissions)

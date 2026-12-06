@@ -1,5 +1,28 @@
 # Changelog
 
+## Unreleased
+
+Second audit pass; details in [`docs/AUDIT-2026-12.md`](docs/AUDIT-2026-12.md#second-pass-after-v020) (#48–63).
+
+### Fixed
+- **PCAN .trc v2.x files did not parse** (nor v1.0, v1.2, v1.3): only v1.1 worked. Every layout from v1.0 to v2.1 is now read, including CAN FD; RTR, status and error lines are skipped. Cross-checked against python-can.
+- Vector .asc `CANFD` lines are parsed; remote frames and `ErrorFrame` lines are skipped instead of counted as errors; the payload length follows the DLC.
+- Importing the same DBC or signals file twice no longer duplicates signals.
+- A DBC imported before or during live capture attaches to IDs as they appear.
+- Parsing, opening a file or loading a session during capture stops the capture first.
+- Closing the app mid-capture stops candump.
+- The capture reader keeps going after a non-UTF-8 line.
+- Stats timing and the sidebar duration are computed in time order; bare `ID#data` logs no longer show made-up rates.
+- The frame filter shows conditions it can't read; arrow-key navigation highlights the current row.
+- Clipboard failures are reported; the theme button label, file picker and input placeholder are corrected.
+- Release builds use the committed `Cargo.lock` (`--locked`).
+
+### Performance
+- Signal decoding ~42% faster (bit positions cached per signal).
+
+### Added
+- `npm run crosscheck` also compares the .trc/.asc parsers with python-can, on format fixtures in `tests/fixtures/` and the demo log.
+
 ## v0.2.0 (2026-12-05)
 
 The first release after a full code audit. The audit report, with how each

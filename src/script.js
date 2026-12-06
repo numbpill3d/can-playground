@@ -16,8 +16,11 @@ let captureRunning = false;
 let captureUnlisten = null;
 let captureStoppedUnlisten = null;
 let liveUpdateTimer = null;
-let captureGeneration = null;
-let framesFromText = true;        // false once live frames were added: textarea no longer matches     // set from start_capture; events from older captures are ignored
+let captureGeneration = null;     // set from start_capture; events from older captures are ignored
+let framesFromText = true;        // false once live frames were added: textarea no longer matches
+// Signals (DBC or imported) for IDs not seen yet. They attach when the ID
+// first appears, e.g. during live capture. Cleared by Parse and Clear.
+let pendingSignals = new Map();
 
 // virtual scroll state
 let vs = null;       // { frames, allFrames, origIdxs, t0, maxLen, hlType, baseFrame, coverage }
@@ -216,6 +219,7 @@ function setupEventListeners() {
     document.addEventListener('keydown', handleKeyNav);
 
     // Context menu
+    hexDumpContainer.addEventListener('contextmenu', onHexContextMenu);
     document.addEventListener('click', () => { contextMenu.style.display = 'none'; });
     document.addEventListener('keydown', e => { if (e.key === 'Escape') contextMenu.style.display = 'none'; });
     contextMenu.querySelectorAll('.context-item').forEach(item => {
@@ -242,6 +246,11 @@ function updateGraphToolbarState() {
 function parseLog() {
     const input = logInput.value.trim();
     if (!input) { showMessage('Paste some CAN log data first', 'error'); return; }
+    // a running capture would keep appending its frames to the new log
+    if (captureRunning) stopCapture();
+    if (liveUpdateTimer) { clearTimeout(liveUpdateTimer); liveUpdateTimer = null; }
+    liveDirtyIds.clear();
+    pendingSignals.clear();
     framesFromText = true;
 
     canFrames = [];
@@ -280,15 +289,22 @@ function isHeaderLine(line) {
 function addFrame(frame) {
     canFrames.push(frame);
     let g = canGroups.get(frame.id);
-    if (!g) { g = []; canGroups.set(frame.id, g); }
+    if (!g) {
+        g = []; canGroups.set(frame.id, g);
+        const pend = pendingSignals.get(frame.id);
+        if (pend) { mergeAnnotations(frame.id, pend); pendingSignals.delete(frame.id); }
+    }
     frame.gi = g.length;              // index within its ID group (O(1) lookup later)
     g.push(frame);
     let a = analysisState.get(frame.id);
-    if (!a) { a = { n: 0, prev: null, bytes: [] }; analysisState.set(frame.id, a); }
+    if (!a) { a = { n: 0, prev: null, bytes: [], tmin: Infinity, tmax: -Infinity }; analysisState.set(frame.id, a); }
     analysisAdd(a, frame.payload);
+    if (frame.timestamp < a.tmin) a.tmin = frame.timestamp;
+    if (frame.timestamp > a.tmax) a.tmax = frame.timestamp;
 }
 
 function parseLine(line, idx = 0) {
+    line = line.trim();
     // candump -L: (ts) iface ID#payload   (classic CAN)
     const m1 = line.match(/^\((\d+\.\d+)\)\s+\S+\s+([0-9A-Fa-f]+)#([0-9A-Fa-f]*)$/);
     if (m1) return buildFrame(normalizeId(m1[2]), parseFloat(m1[1]), m1[3]);
@@ -300,36 +316,127 @@ function parseLine(line, idx = 0) {
     // candump -L remote frame: (ts) iface ID#R[len] -> no payload, skip quietly
     if (/^\((\d+\.\d+)\)\s+\S+\s+[0-9A-Fa-f]+#R\d*$/i.test(line)) return null;
 
-    // Vector .asc: ts  ch  ID[x]  Rx/Tx  d  dlc  B0 B1 ...
-    // e.g.  "   0.000123  1  0CF  Rx   d 8  AA BB CC DD EE FF 00 11"
-    //       "   0.000123  1  18FEF100x  Rx   d 8  ..."  (x = 29-bit extended ID)
-    const m3 = line.match(/^\s*([\d.]+)\s+\d+\s+([0-9A-Fa-f]+)(x?)\s+\w+\s+d\s+\d+\s+((?:[0-9A-Fa-f]{2}\s*)+)/i);
-    if (m3) {
-        const hex = m3[4].trim().replace(/\s+/g, '');
-        return buildFrame(normalizeId(m3[2], !!m3[3]), parseFloat(m3[1]), hex);
-    }
+    // .asc and .trc are column formats: tokenise once, try each layout
+    const tokens = line.split(/\s+/);
+    const asc = parseAscLine(tokens);
+    if (asc !== undefined) return asc;
+    const trc = parseTrcLine(tokens);
+    if (trc !== undefined) return trc;
 
-    // PCAN .trc v1.1: idx)  ts  Rx/Tx  ID  dlc  B0 B1 ...
-    // e.g.  "   1)     0.0000 Rx  0123  8  AA BB CC DD EE FF 00 11"
-    const m4 = line.match(/^\s*\d+\)\s+([\d.]+)\s+\w+\s+([0-9A-Fa-f]+)\s+\d+\s+((?:[0-9A-Fa-f]{2}\s*)+)/i);
-    if (m4) {
-        const hex = m4[3].trim().replace(/\s+/g, '');
-        return buildFrame(normalizeId(m4[2]), parseFloat(m4[1]) / 1000, hex);
-    }
-
-    // PCAN .trc v2.x: idx)  ts  DT  ID  dlc  B0 B1 ...
-    // e.g.  "      1)       0.0123 DT 0123 8  AA BB CC DD EE FF 00 11"
-    const m5 = line.match(/^\s*\d+\)\s+([\d.]+)\s+DT\s+([0-9A-Fa-f]+)\s+\d+\s+((?:[0-9A-Fa-f]{2}\s*)+)/i);
-    if (m5) {
-        const hex = m5[3].trim().replace(/\s+/g, '');
-        return buildFrame(normalizeId(m5[2]), parseFloat(m5[1]) / 1000, hex);
-    }
-
-    // simple: ID#payload — use sequential synthetic timestamps
+    // simple: ID#payload. No timestamps in this format: 1 ms per line is
+    // assigned and the frame is flagged, so views can say the timing is synthetic.
     const m2 = line.match(/^([0-9A-Fa-f]+)#([0-9A-Fa-f]*)$/);
-    if (m2) return buildFrame(normalizeId(m2[1]), idx * 0.001, m2[2]);
+    if (m2) {
+        const f = buildFrame(normalizeId(m2[1]), idx * 0.001, m2[2]);
+        f.syntheticTime = true;
+        return f;
+    }
 
     throw new Error('no match');
+}
+
+// "AA"/"aa"/"aA" -> 170 for every two-digit hex token: one lookup per data
+// byte instead of a regex test plus parseInt.
+const HEX_BYTE_VALUE = new Map();
+for (let v = 0; v < 256; v++) {
+    const h = v.toString(16).padStart(2, '0');
+    for (const a of new Set([h[0], h[0].toUpperCase()]))
+        for (const b of new Set([h[1], h[1].toUpperCase()])) HEX_BYTE_VALUE.set(a + b, v);
+}
+// CAN FD DLC codes 9–15 stand for 12, 16, 20, 24, 32, 48 and 64 bytes.
+const FD_DLC_LEN = [0, 1, 2, 3, 4, 5, 6, 7, 8, 12, 16, 20, 24, 32, 48, 64];
+const isDir = s => s === 'Rx' || s === 'Tx';
+const isHexId = s => /^[0-9A-Fa-f]{1,8}$/.test(s);
+
+// Exactly `len` data bytes from tokens t[from…]. Tokens after them (Vector's
+// "Length = …", PEAK's "BUSHEAVY") are ignored.
+function takeBytes(t, from, len) {
+    if (!Number.isInteger(len) || len < 0 || len > 64 || t.length - from < len) throw new Error('short payload');
+    const payload = new Array(len);
+    for (let k = 0; k < len; k++) {
+        const v = HEX_BYTE_VALUE.get(t[from + k]);
+        if (v === undefined) throw new Error('bad payload byte');
+        payload[k] = v;
+    }
+    return payload;
+}
+function countHexBytes(t, from) {
+    let k = from;
+    while (k < t.length && HEX_BYTE_VALUE.has(t[k])) k++;
+    return k - from;
+}
+function frameFromBytes(id, timestamp, payload) {
+    if (!Number.isFinite(timestamp)) throw new Error('bad timestamp');
+    return { id, timestamp, payload, dlc: payload.length };
+}
+
+// Vector .asc, from whitespace tokens t. Returns a frame, null for a line to
+// skip quietly (remote or error frame), or undefined if the line is not ASC.
+//   classic: "0.000123 1  18FEF100x  Rx   d 8  AA BB …"   (x = 29-bit ID)
+//   remote:  "0.019500 1  123        Rx   r 4"
+//   error:   "0.039500 1  ErrorFrame"
+//   CAN FD:  "0.029500 CANFD 1 Rx 456 [name] <brs> <esi> <dlc> <len> <data…> …"
+function parseAscLine(t) {
+    if (t.length < 3 || !/^\d+\.\d+$/.test(t[0])) return undefined;
+    const ts = parseFloat(t[0]);
+    if (/^canfd$/i.test(t[1])) {
+        // <ch> <dir> <id> [symbolic name] <brs> <esi> <dlc> <data length> <data…>
+        if (t.length < 9 || !isDir(t[3])) return undefined;
+        const idm = t[4].match(/^([0-9A-Fa-f]{1,8})(x?)$/i);
+        if (!idm) return undefined;
+        let i = 5;
+        if (t[i] !== '0' && t[i] !== '1') i++;               // optional symbolic name
+        const len = parseInt(t[i + 3], 10);
+        if (len === 0 && t[i + 2] !== '0') return null;      // remote request
+        return frameFromBytes(normalizeId(idm[1], !!idm[2]), ts, takeBytes(t, i + 4, len));
+    }
+    if (!/^\d+$/.test(t[1])) return undefined;
+    if (/^errorframe$/i.test(t[2])) return null;
+    const idm = t[2].match(/^([0-9A-Fa-f]{1,8})(x?)$/i);
+    if (!idm || t.length < 5 || !isDir(t[3])) return undefined;
+    if (t[4] === 'r' || t[4] === 'R') return null;           // remote frame: no data
+    if (t[4] !== 'd' && t[4] !== 'D') return undefined;
+    return frameFromBytes(normalizeId(idm[1], !!idm[2]), ts, takeBytes(t, 6, FD_DLC_LEN[parseInt(t[5], 16)] ?? -1));
+}
+
+// PCAN .trc, every layout in PEAK's spec (timestamps in ms), from whitespace
+// tokens t. Returns a frame, null for a line to skip quietly (RTR, status,
+// error), or undefined if the line is not TRC.
+//   v1.0  "1)  1059  0300  8  data"                  no direction column
+//   v1.1  "1)  1059.9  Rx  0300  8  data"
+//   v1.2  "1)  1059.9  1  Rx  0300  8  data"         + bus
+//   v1.3  "1)  1059.9  1  Rx  0300  -  8  data"      + reserved "-"
+//   v2.x  "1  1059.900  DT  [bus]  0300  Rx  [-]  8  data"   no ")" after N;
+//         v2.0's length column is a byte count, v2.1's is the DLC code
+function parseTrcLine(t) {
+    if (t.length < 4 || !/^\d+\)?$/.test(t[0]) || !/^[\d.]+$/.test(t[1])) return undefined;
+    const ts = parseFloat(t[1]) / 1000;
+    let i;                                                    // index of the ID token
+    if (t[0].endsWith(')')) {
+        if (t[2] === 'Warng' || t[2] === 'Error' || t[3] === 'Warng' || t[3] === 'Error') return null;
+        i = isDir(t[2]) ? 3                                   // v1.1
+            : isDir(t[3]) && /^\d+$/.test(t[2]) ? 4          // v1.2/1.3 (bus, dir)
+            : 2;                                              // v1.0
+    } else {
+        const type = t[2];
+        if (!/^[A-Z]{2}$/.test(type)) return undefined;
+        if (!['DT', 'FD', 'FB', 'FE', 'BI', 'RR'].includes(type)) return null;  // status/error/event
+        const d = isDir(t[4]) ? 4 : isDir(t[5]) ? 5 : -1;    // [bus] ID dir
+        if (d < 0) return undefined;
+        if (type === 'RR') return null;
+        i = d - 1;
+    }
+    if (!isHexId(t[i])) return undefined;
+    let j = i + 1;
+    if (!t[0].endsWith(')')) j++;                             // v2: skip direction
+    if (t[j] === '-') j++;                                    // v1.3/v2.1 reserved column
+    const lenField = parseInt(t[j], 10);
+    if (t[j + 1] === 'RTR') return null;
+    // v2.0 gives a byte count, v2.1 a DLC code (9-15 = 12-64 bytes for CAN FD):
+    // whichever matches the number of data bytes present is the one in use.
+    const n = countHexBytes(t, j + 1);
+    const len = n !== lenField && FD_DLC_LEN[lenField] === n ? n : lenField;
+    return frameFromBytes(normalizeId(t[i]), ts, takeBytes(t, j + 1, len));
 }
 
 function buildFrame(id, timestamp, hex) {
@@ -381,9 +488,6 @@ function updateIdList() {
     const sorted = Array.from(canGroups.keys()).sort((a, b) => parseInt(a, 16) - parseInt(b, 16));
     for (const id of sorted) {
         const frames = canGroups.get(id);
-        const analysis = fieldAnalysisMap.get(id) || [];
-        const changing = analysis.filter(f => f.isVariable).length;
-        const dur = (frames[frames.length-1].timestamp - frames[0].timestamp).toFixed(3);
         const div = document.createElement('div');
         div.className = id === selectedId ? 'id-item selected' : 'id-item';
         div.dataset.id = id;
@@ -408,9 +512,10 @@ function updateIdList() {
 }
 
 function idStatsHtml(id) {
-    const frames = canGroups.get(id);
     const changing = (fieldAnalysisMap.get(id) || []).filter(f => f.isVariable).length;
-    const dur = (frames[frames.length-1].timestamp - frames[0].timestamp).toFixed(3);
+    // earliest to latest (tracked per frame), not last minus first: logs can be out of order
+    const a = analysisState.get(id);
+    const dur = (a && a.n ? a.tmax - a.tmin : 0).toFixed(3);
     return `<span>${dur}s</span>` + (changing
         ? `<span class="id-changing">${changing} changing</span>`
         : `<span class="id-static">static</span>`);
@@ -444,9 +549,12 @@ function selectCanId(id) {
 }
 
 // ── Hex Dump ──────────────────────────────────────────────────────────────────
+// Returns null for an empty filter, else the parsed conditions; parts that
+// don't parse are listed in .invalid so the UI can say so.
 function parseFrameFilter(str) {
     if (!str.trim()) return null;
     const conditions = [];
+    conditions.invalid = [];
     const parts = str.trim().split(/\s*&&\s*|\s+(?=B\d)/i);
     for (const part of parts) {
         const m = part.trim().match(/^B(\d+)\s*(==|!=|>=|<=|>|<)\s*(0x[0-9a-fA-F]+|\d+)$/i);
@@ -455,12 +563,13 @@ function parseFrameFilter(str) {
             op: m[2],
             val: /^0x/i.test(m[3]) ? parseInt(m[3], 16) : parseInt(m[3])
         });
+        else if (part.trim()) conditions.invalid.push(part.trim());
     }
-    return conditions.length ? conditions : null;
+    return conditions;
 }
 
 function applyFilter(frames, conds) {
-    if (!conds) return frames;
+    if (!conds || !conds.length) return frames;
     return frames.filter(f => conds.every(c => {
         if (c.byte >= f.payload.length) return false;
         const v = f.payload[c.byte];
@@ -499,7 +608,10 @@ function renderHexDump() {
     const conds = parseFrameFilter(frameFilterInput.value);
     const frames = applyFilter(allFrames, conds);
 
-    if (conds) {
+    if (conds?.invalid.length) {
+        filterCount.textContent = `not understood: ${conds.invalid.join(', ')}`;
+        filterCount.style.color = 'var(--danger)';
+    } else if (conds) {
         filterCount.textContent = `${frames.length} / ${allFrames.length}`;
         filterCount.style.color = frames.length < allFrames.length ? 'var(--warning)' : 'var(--success)';
     } else {
@@ -523,6 +635,7 @@ function renderHexDump() {
     // Preserve scroll position when only highlight/annotation changes, not ID/filter
     const renderKey = `${selectedId}::${frameFilterInput.value}`;
     const savedScrollTop = (vsScrollKey === renderKey) ? hexDumpContainer.scrollTop : 0;
+    if (vsScrollKey !== renderKey) hexFrameIdx = -1;    // keyboard cursor starts over on a new view
     vsScrollKey = renderKey;
 
     vs = { frames, allFrames, origIdxs, t0: minTimestamp(allFrames), maxLen, hlType, baseFrame, coverage };
@@ -583,20 +696,20 @@ function vsUpdate() {
         rowsHtml += buildRowHtml(frames[i], origIdxs[i], i, t0, maxLen, hlType, baseFrame, coverage, frames);
     }
     botEl.insertAdjacentHTML('beforebegin', rowsHtml);
+    // (right-click is handled by one delegated listener on the container)
+}
 
-    // Context menu handlers
-    topEl.parentElement.querySelectorAll('.hex-row').forEach(row => {
-        row.addEventListener('contextmenu', e => {
-            e.preventDefault();
-            contextMenuFrame = allFrames[parseInt(row.dataset.frameIdx)];
-            showContextMenu(e.pageX, e.pageY);
-        });
-    });
+function onHexContextMenu(e) {
+    const row = e.target.closest?.('.hex-row');
+    if (!row || !vs) return;
+    e.preventDefault();
+    contextMenuFrame = vs.allFrames[parseInt(row.dataset.frameIdx)];
+    showContextMenu(e.pageX, e.pageY);
 }
 
 function buildRowHtml(frame, origIdx, frameIdx, t0, maxLen, hlType, baseFrame, coverage, displayedFrames) {
     const rel = (frame.timestamp - t0).toFixed(3);
-    let html = `<tr class="hex-row" data-frame-idx="${origIdx}">`;
+    let html = `<tr class="hex-row${frameIdx === hexFrameIdx ? ' kbd-current' : ''}" data-frame-idx="${origIdx}">`;
     html += `<td class="col-idx">${origIdx}</td>`;
     html += `<td class="col-time">${rel}</td>`;
 
@@ -1084,17 +1197,23 @@ function renderStats() {
     }
     html += '</tbody></table>';
 
-    // Timing stats
-    if (frames.length > 1 && frames[0].timestamp !== frames[1].timestamp) {
+    // Timing stats, in time order (concatenated logs can go backwards).
+    // Simple "ID#data" input has no timestamps, so its timing would be made up.
+    const synthetic = frames[0].syntheticTime;
+    if (synthetic) {
+        html += `<div class="stats-timing"><div class="stats-timing-title">Timing</div>
+            <p class="empty-message">This log format has no timestamps (1 ms per line was assigned), so rates and intervals are not shown.</p></div>`;
+    } else if (frames.length > 1) {
+        const ordered = timeOrdered(frames);
         const intervals = [];
-        for (let i = 1; i < frames.length; i++)
-            intervals.push(frames[i].timestamp - frames[i-1].timestamp);
+        for (let i = 1; i < ordered.length; i++)
+            intervals.push(ordered[i].timestamp - ordered[i-1].timestamp);
 
         const [minS, maxS] = minMax(intervals);
         const minI  = minS * 1000;
         const maxI  = maxS * 1000;
         const meanI = intervals.reduce((a, b) => a + b, 0) / intervals.length * 1000;
-        const dur   = frames[frames.length-1].timestamp - frames[0].timestamp;
+        const dur   = ordered[ordered.length-1].timestamp - ordered[0].timestamp;
 
         html += `<div class="stats-timing">
             <div class="stats-timing-title">Timing</div>
@@ -1102,7 +1221,7 @@ function renderStats() {
                 <div><span>Min interval</span><strong>${minI.toFixed(3)} ms</strong></div>
                 <div><span>Max interval</span><strong>${maxI.toFixed(3)} ms</strong></div>
                 <div><span>Avg interval</span><strong>${meanI.toFixed(3)} ms</strong></div>
-                <div><span>Avg rate</span><strong>${(1000/meanI).toFixed(1)} Hz</strong></div>
+                <div><span>Avg rate</span><strong>${meanI > 0 ? (1000/meanI).toFixed(1) + ' Hz' : '—'}</strong></div>
                 <div><span>Total span</span><strong>${dur.toFixed(3)} s</strong></div>
                 <div><span>Frame count</span><strong>${frames.length}</strong></div>
             </div>
@@ -1121,9 +1240,10 @@ function handleDBCImport(e) {
         const result = applyDBC(parseDBC(ev.target.result));
         showMessage(
             `DBC: ${result.applied} signals applied to ${result.matched} IDs` +
-            (result.skipped ? ` · ${result.skipped} IDs not in log` : '') +
+            (result.replaced ? ` (${result.replaced} replaced same-named signals)` : '') +
+            (result.pending ? ` · ${result.pending} IDs not seen yet, attached if they appear` : '') +
             (result.invalid ? ` · ${result.invalid} invalid signals ignored` : ''),
-            'success'
+            'success', 6000
         );
         renderAnnotations();
         renderHexDump();
@@ -1165,20 +1285,43 @@ function parseDBC(text) {
     return messages;
 }
 
+// Signals for IDs already loaded are attached now; the rest wait in
+// pendingSignals and attach when the ID first appears (live capture).
 function applyDBC(dbcMessages) {
-    let applied = 0, matched = 0, skipped = 0, invalid = 0;
+    let applied = 0, matched = 0, pending = 0, invalid = 0, replaced = 0;
     for (const [dbcId, signals] of Object.entries(dbcMessages)) {
-        const loadedId = canGroups.has(dbcId) ? dbcId : null;
-        if (!loadedId) { skipped++; continue; }
-        matched++;
-        if (!annotations.has(loadedId)) annotations.set(loadedId, []);
+        const clean = [];
         for (const s of signals) {
-            const clean = sanitizeAnnotation(s);
-            if (!clean) { invalid++; continue; }
-            annotations.get(loadedId).push(clean); applied++;
+            const c = sanitizeAnnotation(s);
+            if (c) clean.push(c); else invalid++;
+        }
+        if (!clean.length) continue;
+        if (canGroups.has(dbcId)) {
+            matched++;
+            const r = mergeAnnotations(dbcId, clean);
+            applied += clean.length; replaced += r;
+        } else {
+            pending++;
+            pendingSignals.set(dbcId, mergeInto(pendingSignals.get(dbcId) || [], clean).list);
         }
     }
-    return { applied, matched, skipped, invalid };
+    return { applied, matched, pending, invalid, replaced };
+}
+
+// A signal with the same name as an existing one on that ID replaces it, so
+// importing the same DBC or signals file twice doesn't duplicate signals.
+function mergeInto(list, incoming) {
+    let replaced = 0;
+    for (const ann of incoming) {
+        const i = list.findIndex(a => a.name === ann.name);
+        if (i >= 0) { list[i] = ann; replaced++; } else list.push(ann);
+    }
+    return { list, replaced };
+}
+function mergeAnnotations(id, incoming) {
+    const { list, replaced } = mergeInto(annotations.get(id) || [], incoming);
+    annotations.set(id, list);
+    return replaced;
 }
 
 // ── Annotations ───────────────────────────────────────────────────────────────
@@ -1201,8 +1344,17 @@ function signalBitPositions(ann) {
 
 // Arithmetic instead of 32-bit bitwise ops, so signals up to 53 bits decode
 // exactly (bitwise <<, | wrapped at 32 bits and broke signed handling).
+// Bit positions depend only on the annotation, which is never mutated after
+// sanitizeAnnotation, so they are computed once per annotation, not per frame.
+const bitPositionCache = new WeakMap();
+function cachedBitPositions(ann) {
+    let p = bitPositionCache.get(ann);
+    if (!p) { p = signalBitPositions(ann); bitPositionCache.set(ann, p); }
+    return p;
+}
+
 function decodeRaw(ann, payload) {
-    const positions = signalBitPositions(ann);
+    const positions = cachedBitPositions(ann);
     const len = positions.length;
     let value = 0;
     for (let i = 0; i < len; i++) {
@@ -1361,19 +1513,22 @@ function copyFrameAs(frame, format) {
     const hexPay = frame.payload.map(b => b.toString(16).toUpperCase().padStart(2,'0')).join('');
     let text = '';
     switch (format) {
-        case 'candump': text = `(${frame.timestamp.toFixed(6)}) can0 ${frame.id}#${hexPay}`; break;
+        case 'candump': text = candumpLine(frame); break;
         case 'hex':     text = hexPay; break;
         case 'python':  text = `b'${frame.payload.map(b=>`\\x${b.toString(16).padStart(2,'0')}`).join('')}'`; break;
         case 'c':       text = `{${frame.payload.map(b=>`0x${b.toString(16).toUpperCase().padStart(2,'0')}`).join(', ')}}`; break;
         case 'csv':     text = frame.payload.join(','); break;
     }
-    navigator.clipboard.writeText(text).then(() => showMessage(`Copied as ${format}`, 'success'));
+    navigator.clipboard.writeText(text).then(
+        () => showMessage(`Copied as ${format}`, 'success'),
+        err => showMessage(`Copy failed: ${err?.message || err}`, 'error'));
 }
 
 // ── Clear / Export ────────────────────────────────────────────────────────────
 function clearAll() {
     if (captureRunning) stopCapture();
     canFrames = []; canGroups.clear(); fieldAnalysisMap.clear(); analysisState.clear(); liveDirtyIds.clear();
+    pendingSignals.clear();
     annotations.clear(); graphOverlayIds.clear(); idLabels.clear();
     selectedId = null; hexFrameIdx = 0; vs = null;
     logInput.value = '';
@@ -1565,21 +1720,25 @@ function importSignals(file) {
         try {
             const data = JSON.parse(e.target.result);
             const src = data.annotations || data; // handle both session files and bare annotation exports
-            let applied = 0;
+            if (!src || typeof src !== 'object') throw new Error('no annotations object');
+            let applied = 0, pending = 0;
             for (const [rawId, anns] of Object.entries(src)) {
-                if (!Array.isArray(anns)) continue;
+                // keys must be CAN IDs ("version", "timestamp" etc. are not)
+                if (!Array.isArray(anns) || !/^[0-9A-Fa-f]{1,8}$/.test(rawId)) continue;
                 const id = normalizeKey(rawId);
                 const clean = anns.map(sanitizeAnnotation).filter(Boolean);
-                if (!annotations.has(id)) annotations.set(id, []);
-                annotations.get(id).push(...clean);
-                applied += clean.length;
+                if (!clean.length) continue;
+                if (canGroups.has(id)) { mergeAnnotations(id, clean); applied += clean.length; }
+                else { pendingSignals.set(id, mergeInto(pendingSignals.get(id) || [], clean).list); pending += clean.length; }
             }
             renderAnnotations();
             renderHexDump();
+            const n = `${applied} signal${applied !== 1 ? 's' : ''}` +
+                (pending ? ` (${pending} more for IDs not seen yet, attached if they appear)` : '');
             const oldMotorola = (data.version ?? 1) < 3 && Object.values(src).some(list =>
                 Array.isArray(list) && list.some(a => a?.byteOrder === 'motorola'));
-            if (oldMotorola) showMessage(`Imported ${applied} signal${applied !== 1 ? 's' : ''}. File is from v0.1.0: check hand-entered Motorola signals, start-bit numbering changed (now DBC MSB convention)`, 'error', 12000);
-            else showMessage(`Imported ${applied} signal${applied !== 1 ? 's' : ''}`, 'success');
+            if (oldMotorola) showMessage(`Imported ${n}. File is from v0.1.0: check hand-entered Motorola signals, start-bit numbering changed (now DBC MSB convention)`, 'error', 12000);
+            else showMessage(`Imported ${n}`, 'success');
         } catch (err) {
             showMessage(`Import failed: ${err.message}`, 'error');
         }
@@ -1647,10 +1806,17 @@ function handleKeyNav(e) {
         if (!vs || !vs.frames.length) return;
         e.preventDefault();
         const total = vs.frames.length;
+        // after mouse scrolling, continue from the top visible row
+        const firstVisible = Math.floor(hexDumpContainer.scrollTop / VS_ROW_H);
+        const visibleRows = Math.max(1, Math.floor(hexDumpContainer.clientHeight / VS_ROW_H) - 1);
+        if (hexFrameIdx < firstVisible || hexFrameIdx >= firstVisible + visibleRows) hexFrameIdx = firstVisible - (e.key === 'ArrowDown' ? 1 : -1);
         hexFrameIdx = e.key === 'ArrowDown'
             ? Math.min(hexFrameIdx + 1, total - 1)
             : Math.max(hexFrameIdx - 1, 0);
-        hexDumpContainer.scrollTop = hexFrameIdx * VS_ROW_H;
+        // scroll only as far as needed to keep the current row in view
+        if (hexFrameIdx < firstVisible) hexDumpContainer.scrollTop = hexFrameIdx * VS_ROW_H;
+        else if (hexFrameIdx >= firstVisible + visibleRows) hexDumpContainer.scrollTop = (hexFrameIdx - visibleRows + 1) * VS_ROW_H;
+        vsUpdate();
     }
 }
 

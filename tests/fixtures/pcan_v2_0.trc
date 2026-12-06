@@ -1,0 +1,12 @@
+;$FILEVERSION=2.0
+;$STARTTIME=45000.0
+;$COLUMNS=N,O,T,I,d,l,D
+;
+;   Hand-written to PEAK's TRC v2.0 layout (columns above); read by python-can
+;   in tests/crosscheck-formats.mjs.
+;---+-- ------+------ +- --+----- +- +- +- -- -- -- -- -- -- --
+      1         0.000 DT     00C9 Rx 8  8E 0C 55 00 00 00 00 EF
+      2        10.000 DT 18FEF100 Rx 4  FF 00 00 FF
+      3        20.000 RR     0123 Rx 4
+      4        30.000 FD     0456 Rx 12 00 01 02 03 04 05 06 07 08 09 0A 0B
+      5        40.500 DT     07E8 Tx 2  02 01
