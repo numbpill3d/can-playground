@@ -11,63 +11,133 @@
 </head>
 <body>
     <div class="container">
-        <!-- Header -->
+        <!-- Menu bar. Menu items keep the element IDs the old header buttons had. -->
         <header class="header">
-            <h1>CAN Frame Playground</h1>
-            <div class="controls">
-                <div class="ctrl-group">
-                    <button id="dbcImportBtn" class="btn btn-secondary" title="Import a .dbc file to auto-annotate all matching IDs">Import DBC</button>
-                    <input type="file" id="dbcFileInput" accept=".dbc" style="display:none">
+            <div class="brand" aria-hidden="true"><span class="brand-mark"></span>CAN Frame Playground</div>
+            <nav class="menubar" role="menubar" aria-label="Main menu">
+                <div class="menu">
+                    <button class="menu-btn" role="menuitem" aria-haspopup="true" aria-expanded="false">File</button>
+                    <div class="menu-list" role="menu">
+                        <button class="menu-item" role="menuitem" id="openFileBtn">Open Log…<kbd>Ctrl+O</kbd></button>
+                        <button class="menu-item" role="menuitem" id="openDemoBtn">Open Demo Data<kbd></kbd></button>
+                        <div class="menu-sep" role="separator"></div>
+                        <button class="menu-item" role="menuitem" id="loadSessionBtn">Load Session…<kbd></kbd></button>
+                        <button class="menu-item" role="menuitem" id="saveSessionBtn">Save Session<kbd>Ctrl+S</kbd></button>
+                        <div class="menu-sep" role="separator"></div>
+                        <button class="menu-item" role="menuitem" id="dbcImportBtn">Import DBC…<kbd></kbd></button>
+                        <button class="menu-item" role="menuitem" id="importSignalsBtn">Import Signals…<kbd></kbd></button>
+                        <div class="menu-sep" role="separator"></div>
+                        <button class="menu-item" role="menuitem" id="exportBtn">Export Signals (JSON)<kbd></kbd></button>
+                        <button class="menu-item" role="menuitem" id="exportCsvBtn">Export Decoded CSV<kbd></kbd></button>
+                    </div>
                 </div>
-                <div class="ctrl-group">
-                    <button id="saveSessionBtn" class="btn btn-secondary" title="Save session (log + annotations) to a .json file">Save Session</button>
-                    <button id="loadSessionBtn" class="btn btn-secondary" title="Load a previously saved session file">Load Session</button>
-                    <input type="file" id="sessionFileInput" accept=".json" style="display:none">
+                <div class="menu">
+                    <button class="menu-btn" role="menuitem" aria-haspopup="true" aria-expanded="false">Edit</button>
+                    <div class="menu-list" role="menu">
+                        <button class="menu-item" role="menuitem" id="parseBtn">Parse Log<kbd>Ctrl+Enter</kbd></button>
+                        <button class="menu-item" role="menuitem" id="findFramesBtn">Filter Frames<kbd>F</kbd></button>
+                        <div class="menu-sep" role="separator"></div>
+                        <button class="menu-item" role="menuitem" id="clearBtn">Clear All<kbd></kbd></button>
+                    </div>
                 </div>
-                <div class="ctrl-group">
-                    <button id="exportBtn" class="btn btn-secondary" title="Export all signal annotations as JSON">Export Signals</button>
-                    <button id="importSignalsBtn" class="btn btn-secondary" title="Import a signals JSON file and merge annotations">Import Signals</button>
-                    <input type="file" id="importSignalsInput" accept=".json" style="display:none">
-                    <button id="exportCsvBtn" class="btn btn-secondary" title="Export decoded signal values for all frames as CSV">Export CSV</button>
+                <div class="menu">
+                    <button class="menu-btn" role="menuitem" aria-haspopup="true" aria-expanded="false">View</button>
+                    <div class="menu-list" role="menu">
+                        <button class="menu-item" role="menuitem" data-goto-tab="hex">Hex Dump<kbd>1</kbd></button>
+                        <button class="menu-item" role="menuitem" data-goto-tab="graph">Graph<kbd>2</kbd></button>
+                        <button class="menu-item" role="menuitem" data-goto-tab="bitmap">Bit Map<kbd>3</kbd></button>
+                        <button class="menu-item" role="menuitem" data-goto-tab="stats">Stats<kbd>4</kbd></button>
+                        <button class="menu-item" role="menuitem" data-goto-tab="annotations">Annotations<kbd>5</kbd></button>
+                        <div class="menu-sep" role="separator"></div>
+                        <button class="menu-item" role="menuitemcheckbox" aria-checked="true" id="toggleLogPanelBtn">Show Log Input<kbd>Ctrl+L</kbd></button>
+                        <button class="menu-item" role="menuitemcheckbox" aria-checked="false" id="compactHexBtn">Compact Hex Rows<kbd>C</kbd></button>
+                        <div class="menu-sep" role="separator"></div>
+                        <button class="menu-item" role="menuitem" id="darkModeToggle">Light Theme<kbd></kbd></button>
+                    </div>
+                </div>
+                <div class="menu" id="captureMenu">
+                    <button class="menu-btn" role="menuitem" aria-haspopup="true" aria-expanded="false">Capture</button>
+                    <div class="menu-list" role="menu">
+                        <button class="menu-item" role="menuitem" id="captureMenuStartBtn">Start Capture<kbd></kbd></button>
+                        <button class="menu-item" role="menuitem" id="refreshIfacesBtn">Refresh Interfaces<kbd></kbd></button>
+                    </div>
+                </div>
+                <div class="menu">
+                    <button class="menu-btn" role="menuitem" aria-haspopup="true" aria-expanded="false">Tools</button>
+                    <div class="menu-list" role="menu">
+                        <button class="menu-item" role="menuitem" id="compareIdsMenuBtn">Compare IDs on Graph…<kbd></kbd></button>
+                        <button class="menu-item" role="menuitem" id="resetZoomMenuBtn">Reset Graph Zoom<kbd></kbd></button>
+                        <div class="menu-sep" role="separator"></div>
+                        <button class="menu-item" role="menuitemradio" aria-checked="true" data-sort="id">Sort IDs by ID<kbd></kbd></button>
+                        <button class="menu-item" role="menuitemradio" aria-checked="false" data-sort="changing">Sort IDs by Most Changing<kbd></kbd></button>
+                        <button class="menu-item" role="menuitemradio" aria-checked="false" data-sort="rate">Sort IDs by Rate<kbd></kbd></button>
+                    </div>
+                </div>
+                <div class="menu">
+                    <button class="menu-btn" role="menuitem" aria-haspopup="true" aria-expanded="false">Help</button>
+                    <div class="menu-list" role="menu">
+                        <button class="menu-item" role="menuitem" id="shortcutsBtn">Keyboard Shortcuts<kbd>?</kbd></button>
+                        <button class="menu-item" role="menuitem" id="formatsBtn">Supported Formats<kbd></kbd></button>
+                        <div class="menu-sep" role="separator"></div>
+                        <button class="menu-item" role="menuitem" id="aboutBtn">About<kbd></kbd></button>
+                    </div>
+                </div>
+            </nav>
+            <div class="header-right">
+                <div class="capture-indicator" id="captureIndicator" hidden>
+                    <span class="rec-dot" aria-hidden="true"></span>
+                    <span class="rec-label">REC</span>
+                    <span id="captureStats">—</span>
                 </div>
                 <div class="ctrl-group capture-ctrl-group" id="captureGroup">
-                    <select id="captureIfaceSelect" class="toolbar-select capture-iface" title="CAN interface to capture from">
+                    <select id="captureIfaceSelect" class="toolbar-select capture-iface" title="CAN interface to capture from" aria-label="CAN interface">
                         <option value="any">any</option>
                     </select>
-                    <button id="captureBtn" class="btn btn-secondary" title="Start live capture from the selected CAN interface">Start Capture</button>
+                    <button id="captureBtn" class="btn btn-capture" title="Start live capture from the selected CAN interface">● Start Capture</button>
                 </div>
-                <div class="ctrl-group">
-                    <button id="clearBtn" class="btn btn-secondary" title="Clear all frames, annotations, and reset the view">Clear</button>
-                    <button id="darkModeToggle" class="btn btn-secondary" title="Toggle dark / light theme">Light Mode</button>
-                </div>
+                <button id="themeQuickBtn" class="btn btn-icon-lg" title="Toggle light / dark theme" aria-label="Toggle light or dark theme"><svg width="16" height="16" viewBox="0 0 16 16" aria-hidden="true"><circle cx="8" cy="8" r="6.5" fill="none" stroke="currentColor" stroke-width="1.5"/><path d="M8 1.5a6.5 6.5 0 0 1 0 13z" fill="currentColor"/></svg></button>
             </div>
         </header>
 
         <!-- Main Content -->
         <div class="main-content">
-            <!-- Input Section -->
-            <section class="input-section">
-                <div class="input-header">
-                    <h2>Input CAN Log</h2>
-                    <div class="input-actions">
-                        <button id="openFileBtn" class="btn btn-secondary" title="Open a log file">Open File</button>
-                        <input type="file" id="logFileInput" style="display:none">
-                        <button id="parseBtn" class="btn btn-primary" title="Parse the log text above (Ctrl+Enter)">Parse Log</button>
+            <!-- Input Section (collapses to a slim rail once a log is parsed) -->
+            <section class="input-section" id="inputSection">
+                <button class="input-rail" id="inputRailBtn" title="Show the log input (Ctrl+L)" aria-label="Show log input">
+                    <span>LOG INPUT</span>
+                </button>
+                <div class="input-body">
+                    <div class="input-header">
+                        <h2>Log Input</h2>
+                        <div class="input-actions">
+                            <button id="parseBtnInline" class="btn btn-primary" title="Parse the log text (Ctrl+Enter)">Parse Log</button>
+                            <button id="collapseInputBtn" class="btn btn-secondary btn-sm" title="Hide the log input (Ctrl+L)" aria-label="Hide log input">«</button>
+                        </div>
                     </div>
-                </div>
-                <textarea id="logInput"
-                    placeholder="Paste CAN log here, or drag-and-drop a file onto this area&#10;&#10;Supported formats:&#10;  candump -L    (1720000000.123456) can0 123#AABBCCDDEEFF0011&#10;  Vector .asc   0.010000 1  123  Rx  d 8 AA BB CC DD EE FF 00 11&#10;  PCAN .trc     v1.0 – v2.1&#10;  bare          123#AABBCCDDEEFF0011  (no timestamps)"></textarea>
-                <div class="status-bar">
-                    <span id="statusMessage">Ready to parse</span>
-                    <span id="parseStats"></span>
+                    <textarea id="logInput" spellcheck="false" aria-label="CAN log text"
+                        placeholder="Paste a CAN log here, or drop a file anywhere on the window.&#10;New here? File → Open Demo Data.&#10;&#10;Supported formats:&#10;  candump -L    (1720000000.123456) can0 123#AABBCCDDEEFF0011&#10;  Vector .asc   0.010000 1  123  Rx  d 8 AA BB CC DD EE FF 00 11&#10;  PCAN .trc     v1.0 – v2.1&#10;  bare          123#AABBCCDDEEFF0011  (no timestamps)"></textarea>
+                    <input type="file" id="logFileInput" style="display:none">
+                    <input type="file" id="dbcFileInput" accept=".dbc" style="display:none">
+                    <input type="file" id="sessionFileInput" accept=".json" style="display:none">
+                    <input type="file" id="importSignalsInput" accept=".json" style="display:none">
+                    <div class="status-bar">
+                        <span id="parseStats">Paste, drop or open a log</span>
+                    </div>
                 </div>
             </section>
 
             <!-- Sidebar -->
             <aside class="sidebar">
                 <div class="sidebar-header">
-                    <h2>CAN IDs</h2>
-                    <input type="text" id="idFilter" placeholder="Filter IDs...">
+                    <div class="sidebar-title">
+                        <h2>CAN IDs</h2>
+                        <select id="idSort" class="toolbar-select sidebar-sort" title="Sort IDs" aria-label="Sort IDs">
+                            <option value="id">by ID</option>
+                            <option value="changing">most changing</option>
+                            <option value="rate">by rate</option>
+                        </select>
+                    </div>
+                    <input type="text" id="idFilter" placeholder="Filter IDs…" aria-label="Filter IDs">
                 </div>
                 <div id="idList" class="id-list">
                     <p class="empty-message">No data loaded.</p>
@@ -76,19 +146,23 @@
 
             <!-- Main View -->
             <main class="main-view">
-                <div class="view-tabs">
-                    <button class="tab-btn active" data-tab="hex">Hex Dump</button>
-                    <button class="tab-btn" data-tab="graph">Delta Graph</button>
-                    <button class="tab-btn" data-tab="bitmap">Bit Map</button>
-                    <button class="tab-btn" data-tab="stats">Stats</button>
-                    <button class="tab-btn" data-tab="annotations">Annotations</button>
+                <div class="view-tabs" role="tablist" aria-label="Views">
+                    <button class="tab-btn active" role="tab" aria-selected="true" aria-controls="hexTab" data-tab="hex">Hex Dump</button>
+                    <button class="tab-btn" role="tab" aria-selected="false" aria-controls="graphTab" data-tab="graph">Graph</button>
+                    <button class="tab-btn" role="tab" aria-selected="false" aria-controls="bitmapTab" data-tab="bitmap">Bit Map</button>
+                    <button class="tab-btn" role="tab" aria-selected="false" aria-controls="statsTab" data-tab="stats">Stats</button>
+                    <button class="tab-btn" role="tab" aria-selected="false" aria-controls="annotationsTab" data-tab="annotations">Annotations</button>
                 </div>
 
                 <!-- Hex Dump Tab -->
-                <div class="tab-content active" id="hexTab">
+                <div class="tab-content active" id="hexTab" role="tabpanel">
                     <div class="hex-view-header">
                         <h3 id="selectedIdTitle">Select a CAN ID</h3>
                         <div class="hex-controls">
+                            <label class="toolbar-option" title="Shorter rows, hex only (C)">
+                                <input type="checkbox" id="compactHexToggle">
+                                <span>Compact</span>
+                            </label>
                             <label for="highlightMode">Highlight:</label>
                             <select id="highlightMode">
                                 <option value="delta">Delta from Previous</option>
@@ -98,20 +172,21 @@
                         </div>
                     </div>
                     <div class="hex-filter-bar">
-                        <input type="text" id="frameFilter"
+                        <input type="text" id="frameFilter" aria-label="Frame filter"
                             placeholder="Filter: B0>0x80   B2==0xFF   B1!=0x00   (space or && separated)">
                         <span id="filterCount" class="filter-count"></span>
-                        <button id="clearFilterBtn" class="btn-icon">✕</button>
+                        <button id="clearFilterBtn" class="btn-icon" title="Clear filter" aria-label="Clear filter">✕</button>
                     </div>
                     <div id="hexDumpContainer" class="hex-dump-container">
                         <p class="empty-message">Select a CAN ID to view hex dump</p>
                     </div>
+                    <div class="hex-hint">↑/↓ step frames · ←/→ inspect a byte · right-click a row to copy it</div>
                 </div>
 
                 <!-- Graph Tab -->
-                <div class="tab-content" id="graphTab">
+                <div class="tab-content" id="graphTab" role="tabpanel">
                     <div class="graph-toolbar">
-                        <select id="graphChartType" class="toolbar-select">
+                        <select id="graphChartType" class="toolbar-select" aria-label="Graph mode">
                             <option value="values">Byte Values</option>
                             <option value="signals">Decoded Signals</option>
                             <option value="rate">Message Rate</option>
@@ -124,6 +199,10 @@
                             <input type="checkbox" id="graphHideStatic" checked>
                             <span>Hide static</span>
                         </label>
+                        <label class="toolbar-option" id="stackSignalsLbl" title="Give each decoded signal its own panel and y-axis">
+                            <input type="checkbox" id="graphStackSignals" checked>
+                            <span>Separate panels</span>
+                        </label>
                         <button id="compareIdsBtn" class="btn btn-secondary btn-sm" title="Overlay additional CAN IDs on the same graph">Compare IDs ▾</button>
                         <button id="resetZoomBtn" class="btn btn-secondary btn-sm" title="Reset graph zoom and pan to default">Reset Zoom</button>
                         <span id="graphInfo" class="graph-info"></span>
@@ -135,14 +214,21 @@
                 </div>
 
                 <!-- Bit Map Tab -->
-                <div class="tab-content" id="bitmapTab">
+                <div class="tab-content" id="bitmapTab" role="tabpanel">
                     <div class="bitmap-toolbar">
                         <div class="bitmap-legend">
                             <span class="leg-swatch leg-static0"></span><span>Static 0</span>
                             <span class="leg-swatch leg-static1"></span><span>Static 1</span>
                             <span class="leg-swatch leg-toggle"></span><span>Toggling</span>
                         </div>
+                        <span class="bitmap-hint">Drag down across bit rows to define a signal</span>
                         <span id="bitmapInfo" class="graph-info"></span>
+                    </div>
+                    <div class="bitmap-selection" id="bitmapSelection" hidden>
+                        <span id="bitmapSelectionText"></span>
+                        <button id="bitmapMakeMotorola" class="btn btn-primary btn-sm">Create Motorola signal</button>
+                        <button id="bitmapMakeIntel" class="btn btn-secondary btn-sm">Create Intel signal</button>
+                        <button id="bitmapSelectionClear" class="btn-icon" title="Clear selection" aria-label="Clear selection">✕</button>
                     </div>
                     <div class="bitmap-container" id="bitmapContainer">
                         <canvas id="bitMapCanvas"></canvas>
@@ -150,14 +236,14 @@
                 </div>
 
                 <!-- Stats Tab -->
-                <div class="tab-content" id="statsTab">
+                <div class="tab-content" id="statsTab" role="tabpanel">
                     <div id="statsContainer" class="stats-container">
                         <p class="empty-message">Select a CAN ID to view statistics</p>
                     </div>
                 </div>
 
                 <!-- Annotations Tab -->
-                <div class="tab-content" id="annotationsTab">
+                <div class="tab-content" id="annotationsTab" role="tabpanel">
                     <div class="annotation-editor">
                         <h3>Signal Annotations</h3>
                         <div id="annotationList">
@@ -218,22 +304,39 @@
 
         <footer class="footer">
             <div class="footer-content">
-                <span>All processing is local — no data leaves your machine</span>
-                <span id="frameCount">Frames: 0 | IDs: 0</span>
+                <span id="statusMessage" role="status">Ready</span>
+                <span class="footer-right"><span class="footer-local">Local only · no network</span><span id="frameCount">Frames: 0 | IDs: 0</span></span>
             </div>
         </footer>
+    </div>
+
+    <!-- Notifications: errors stay until dismissed -->
+    <div id="toastStack" class="toast-stack" aria-live="polite" aria-relevant="additions"></div>
+
+    <!-- Drop anywhere to open a log -->
+    <div id="dropOverlay" class="drop-overlay" hidden><div>Drop a log file to open it</div></div>
+
+    <!-- Help dialog (shortcuts / formats / about) -->
+    <div id="dialogBackdrop" class="dialog-backdrop" hidden>
+        <div class="dialog" role="dialog" aria-modal="true" aria-labelledby="dialogTitle">
+            <div class="dialog-head">
+                <h2 id="dialogTitle"></h2>
+                <button id="dialogClose" class="btn-icon" aria-label="Close">✕</button>
+            </div>
+            <div id="dialogBody" class="dialog-body"></div>
+        </div>
     </div>
 
     <!-- Bitmap hover tooltip -->
     <div id="bitmapTooltip" class="bitmap-tooltip" style="display:none"></div>
 
     <!-- Context Menu -->
-    <div id="contextMenu" class="context-menu">
-        <div class="context-item" data-format="candump">Copy as candump line</div>
-        <div class="context-item" data-format="hex">Copy as hex string</div>
-        <div class="context-item" data-format="python">Copy as Python bytes</div>
-        <div class="context-item" data-format="c">Copy as C array</div>
-        <div class="context-item" data-format="csv">Copy as CSV</div>
+    <div id="contextMenu" class="context-menu" role="menu">
+        <div class="context-item" role="menuitem" data-format="candump">Copy as candump line</div>
+        <div class="context-item" role="menuitem" data-format="hex">Copy as hex string</div>
+        <div class="context-item" role="menuitem" data-format="python">Copy as Python bytes</div>
+        <div class="context-item" role="menuitem" data-format="c">Copy as C array</div>
+        <div class="context-item" role="menuitem" data-format="csv">Copy as CSV</div>
     </div>
 
     <script src="script.js"></script>

@@ -1,11 +1,12 @@
 {
   "name": "can-frame-playground",
   "private": true,
-  "version": "0.2.1",
+  "version": "0.2.2",
   "type": "module",
   "scripts": {
     "test": "node --test",
     "tauri": "tauri",
+    "demo-data": "node scripts/build-demo-data.mjs",
     "crosscheck": "node tests/crosscheck-cantools.mjs && node tests/crosscheck-formats.mjs"
   },
   "devDependencies": {

@@ -1,5 +1,8 @@
 // CAN Frame Playground
 
+// Shown in Help → About. A test keeps it equal to package.json's version.
+const APP_VERSION = '0.2.2';
+
 // ── Globals ───────────────────────────────────────────────────────────────────
 let canFrames = [];
 let canGroups = new Map();
@@ -25,7 +28,12 @@ let pendingSignals = new Map();
 // virtual scroll state
 let vs = null;       // { frames, allFrames, origIdxs, t0, maxLen, hlType, baseFrame, coverage }
 let vsPending = false;
-const VS_ROW_H = 38;
+// Row height of the virtual-scrolled hex table. Must equal the CSS .hex-row
+// height for the current mode, or scroll positions drift.
+const VS_ROW_H_NORMAL = 38, VS_ROW_H_COMPACT = 22;
+let VS_ROW_H = VS_ROW_H_NORMAL;
+let hexByteIdx = -1;              // keyboard nav: selected byte in the current row
+let idSortMode = 'id';
 const VS_BUFFER = 8;
 let vsScrollKey = '';
 
@@ -147,6 +155,25 @@ const captureIfaceSelect   = document.getElementById('captureIfaceSelect');
 const captureGroup         = document.getElementById('captureGroup');
 const bitMapCanvas         = document.getElementById('bitMapCanvas');
 const deltaChartEl         = document.getElementById('deltaChart');
+const graphStackSignals    = document.getElementById('graphStackSignals');
+const stackSignalsLbl      = document.getElementById('stackSignalsLbl');
+const inputSection         = document.getElementById('inputSection');
+const toggleLogPanelBtn    = document.getElementById('toggleLogPanelBtn');
+const compactHexBtn        = document.getElementById('compactHexBtn');
+const compactHexToggle     = document.getElementById('compactHexToggle');
+const toastStack           = document.getElementById('toastStack');
+const dropOverlay          = document.getElementById('dropOverlay');
+const dialogBackdrop       = document.getElementById('dialogBackdrop');
+const dialogTitle          = document.getElementById('dialogTitle');
+const dialogBody           = document.getElementById('dialogBody');
+const captureIndicator     = document.getElementById('captureIndicator');
+const captureStatsEl       = document.getElementById('captureStats');
+const captureMenuStartBtn  = document.getElementById('captureMenuStartBtn');
+const idSortSelect         = document.getElementById('idSort');
+const bitmapSelectionEl    = document.getElementById('bitmapSelection');
+const bitmapSelectionText  = document.getElementById('bitmapSelectionText');
+const bitmapMakeMotorola   = document.getElementById('bitmapMakeMotorola');
+const bitmapMakeIntel      = document.getElementById('bitmapMakeIntel');
 
 // ── Init ──────────────────────────────────────────────────────────────────────
 document.addEventListener('DOMContentLoaded', () => {
@@ -156,18 +183,28 @@ document.addEventListener('DOMContentLoaded', () => {
 
 function setupEventListeners() {
     parseBtn.addEventListener('click', parseLog);
+    document.getElementById('parseBtnInline').addEventListener('click', parseLog);
     clearBtn.addEventListener('click', clearAll);
     exportBtn.addEventListener('click', exportAnnotations);
     darkModeToggle.addEventListener('click', toggleDarkMode);
+    document.getElementById('themeQuickBtn').addEventListener('click', toggleDarkMode);
     idFilter.addEventListener('input', filterIds);
+    idSortSelect.addEventListener('change', () => setIdSort(idSortSelect.value));
+    document.querySelectorAll('[data-sort]').forEach(b => b.addEventListener('click', () => setIdSort(b.dataset.sort)));
     highlightMode.addEventListener('change', renderHexDump);
     frameFilterInput.addEventListener('input', renderHexDump);
     clearFilterBtn.addEventListener('click', () => { frameFilterInput.value = ''; renderHexDump(); });
     graphDeltaMode.addEventListener('change', renderGraph);
     graphHideStatic.addEventListener('change', renderGraph);
+    graphStackSignals.addEventListener('change', renderGraph);
     graphChartType.addEventListener('change', () => { updateGraphToolbarState(); renderGraph(); });
     compareIdsBtn.addEventListener('click', toggleIdOverlayPanel);
     resetZoomBtn.addEventListener('click', () => { if (chart) chart.resetZoom(); });
+    document.getElementById('compareIdsMenuBtn').addEventListener('click', () => {
+        switchToTab('graph');
+        if (idOverlayPanel.style.display === 'none') toggleIdOverlayPanel();
+    });
+    document.getElementById('resetZoomMenuBtn').addEventListener('click', () => { if (chart) chart.resetZoom(); });
     dbcImportBtn.addEventListener('click', () => dbcFileInput.click());
     dbcFileInput.addEventListener('change', handleDBCImport);
     annotationForm.addEventListener('submit', addAnnotation);
@@ -182,20 +219,34 @@ function setupEventListeners() {
 
     updateGraphToolbarState();
     document.querySelectorAll('.tab-btn').forEach(btn => btn.addEventListener('click', switchTab));
+    document.querySelectorAll('[data-goto-tab]').forEach(b => b.addEventListener('click', () => switchToTab(b.dataset.gotoTab)));
 
-    // File open
+    // File open, demo
     openFileBtn.addEventListener('click', () => logFileInput.click());
     logFileInput.addEventListener('change', e => { if (e.target.files[0]) openLogFile(e.target.files[0]); e.target.value = ''; });
+    document.getElementById('openDemoBtn').addEventListener('click', openDemoData);
+    document.getElementById('findFramesBtn').addEventListener('click', () => { switchToTab('hex'); frameFilterInput.focus(); });
 
-    // Drag-drop on textarea
-    logInput.addEventListener('dragover',  e => { e.preventDefault(); logInput.classList.add('drag-over'); });
-    logInput.addEventListener('dragleave', () => logInput.classList.remove('drag-over'));
-    logInput.addEventListener('drop', e => {
+    // Drop a file anywhere on the window (the log panel may be collapsed)
+    let dragDepth = 0;
+    const hasFiles = e => [...(e.dataTransfer?.types || [])].includes('Files');
+    document.addEventListener('dragenter', e => { if (hasFiles(e)) { dragDepth++; dropOverlay.hidden = false; } });
+    document.addEventListener('dragover',  e => { if (hasFiles(e)) e.preventDefault(); });
+    document.addEventListener('dragleave', e => { if (hasFiles(e) && --dragDepth <= 0) { dragDepth = 0; dropOverlay.hidden = true; } });
+    document.addEventListener('drop', e => {
+        if (!hasFiles(e)) return;
         e.preventDefault();
-        logInput.classList.remove('drag-over');
+        dragDepth = 0; dropOverlay.hidden = true;
         const file = e.dataTransfer.files[0];
         if (file) openLogFile(file);
     });
+
+    // Log panel and compact rows
+    toggleLogPanelBtn.addEventListener('click', () => setLogPanel(inputSection.classList.contains('collapsed')));
+    document.getElementById('collapseInputBtn').addEventListener('click', () => setLogPanel(false));
+    document.getElementById('inputRailBtn').addEventListener('click', () => setLogPanel(true));
+    compactHexBtn.addEventListener('click', () => setCompactHex(!document.body.classList.contains('hex-compact')));
+    compactHexToggle.addEventListener('change', () => setCompactHex(compactHexToggle.checked));
 
     // Session save/load
     saveSessionBtn.addEventListener('click', saveSession);
@@ -211,9 +262,32 @@ function setupEventListeners() {
 
     // Live capture
     captureBtn.addEventListener('click', () => captureRunning ? stopCapture() : startCapture());
+    captureMenuStartBtn.addEventListener('click', () => captureRunning ? stopCapture() : startCapture());
+    document.getElementById('refreshIfacesBtn').addEventListener('click', async () => {
+        await populateCaptureInterfaces();
+        showMessage(`Interfaces: ${[...captureIfaceSelect.options].map(o => o.value).join(', ')}`, 'info');
+    });
     populateCaptureInterfaces();
     captureIfaceSelect.addEventListener('mousedown', populateCaptureInterfaces);
     captureIfaceSelect.addEventListener('focus', populateCaptureInterfaces);
+    if (!window.__TAURI__) {
+        // plain browser: no backend to capture with
+        captureMenuStartBtn.disabled = true;
+        document.getElementById('refreshIfacesBtn').disabled = true;
+        captureMenuStartBtn.title = 'Live capture requires the desktop app';
+    }
+
+    // Bit map selection → signal
+    setupBitmapSelection();
+
+    // Help
+    document.getElementById('shortcutsBtn').addEventListener('click', showShortcutsDialog);
+    document.getElementById('formatsBtn').addEventListener('click', showFormatsDialog);
+    document.getElementById('aboutBtn').addEventListener('click', showAboutDialog);
+    document.getElementById('dialogClose').addEventListener('click', closeDialog);
+    dialogBackdrop.addEventListener('click', e => { if (e.target === dialogBackdrop) closeDialog(); });
+
+    setupMenus();
 
     // Keyboard navigation
     document.addEventListener('keydown', handleKeyNav);
@@ -231,6 +305,165 @@ function setupEventListeners() {
     });
 }
 
+// ── Menu bar ──────────────────────────────────────────────────────────────────
+// Click a title to open; while one is open, hovering another switches to it.
+// Keys: ↓/↑ move between items, ←/→ between menus, Esc closes and returns
+// focus to the title. A click outside or on an item closes it.
+let openMenuEl = null;
+function setupMenus() {
+    const menus = [...document.querySelectorAll('.menubar .menu')];
+    const items = m => [...m.querySelectorAll('.menu-item')].filter(i => !i.disabled);
+    const open = (m, focusFirst = false) => {
+        if (openMenuEl && openMenuEl !== m) close();
+        openMenuEl = m;
+        m.classList.add('open');
+        m.querySelector('.menu-btn').setAttribute('aria-expanded', 'true');
+        if (focusFirst) items(m)[0]?.focus();
+    };
+    const close = (refocus = false) => {
+        if (!openMenuEl) return;
+        const m = openMenuEl;
+        m.classList.remove('open');
+        m.querySelector('.menu-btn').setAttribute('aria-expanded', 'false');
+        openMenuEl = null;
+        if (refocus) m.querySelector('.menu-btn').focus();
+    };
+    menus.forEach((m, mi) => {
+        const btn = m.querySelector('.menu-btn');
+        btn.addEventListener('click', e => { e.stopPropagation(); openMenuEl === m ? close() : open(m); });
+        btn.addEventListener('mouseenter', () => { if (openMenuEl && openMenuEl !== m) open(m); });
+        btn.addEventListener('keydown', e => {
+            if (e.key === 'ArrowDown' || e.key === 'Enter' || e.key === ' ') { e.preventDefault(); open(m, true); }
+            else if (e.key === 'ArrowRight') { e.preventDefault(); menus[(mi + 1) % menus.length].querySelector('.menu-btn').focus(); }
+            else if (e.key === 'ArrowLeft')  { e.preventDefault(); menus[(mi - 1 + menus.length) % menus.length].querySelector('.menu-btn').focus(); }
+        });
+        m.querySelector('.menu-list').addEventListener('keydown', e => {
+            const list = items(m), i = list.indexOf(document.activeElement);
+            if (e.key === 'ArrowDown') { e.preventDefault(); list[(i + 1) % list.length]?.focus(); }
+            else if (e.key === 'ArrowUp') { e.preventDefault(); list[(i - 1 + list.length) % list.length]?.focus(); }
+            else if (e.key === 'ArrowRight' || e.key === 'ArrowLeft') {
+                e.preventDefault();
+                const next = menus[(mi + (e.key === 'ArrowRight' ? 1 : -1) + menus.length) % menus.length];
+                open(next, true);
+            }
+            else if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); close(true); }
+            else if (e.key === 'Tab') close();
+            e.stopPropagation();   // menu keys are not app shortcuts
+        });
+        m.querySelectorAll('.menu-item').forEach(it => it.addEventListener('click', () => close()));
+    });
+    document.addEventListener('click', e => { if (openMenuEl && !openMenuEl.contains(e.target)) close(); });
+}
+
+// ── Log panel, compact rows, sorting ─────────────────────────────────────────
+function setLogPanel(show) {
+    inputSection.classList.toggle('collapsed', !show);
+    toggleLogPanelBtn.setAttribute('aria-checked', String(show));
+    if (show) logInput.focus();
+    // the hex dump and charts get the freed width
+    if (chart) chart.resize();
+    if (document.querySelector('.tab-btn.active')?.dataset.tab === 'bitmap') renderBitMap();
+}
+
+function setCompactHex(on) {
+    document.body.classList.toggle('hex-compact', on);
+    compactHexBtn.setAttribute('aria-checked', String(on));
+    compactHexToggle.checked = on;
+    // keep the same frame at the top when the row height changes
+    const topFrame = Math.floor(hexDumpContainer.scrollTop / VS_ROW_H);
+    VS_ROW_H = on ? VS_ROW_H_COMPACT : VS_ROW_H_NORMAL;
+    vsScrollKey = '';   // force a rebuild without resetting the keyboard cursor
+    const idx = hexFrameIdx, bidx = hexByteIdx;
+    renderHexDump();
+    hexFrameIdx = idx; hexByteIdx = bidx;
+    hexDumpContainer.scrollTop = topFrame * VS_ROW_H;
+    vsUpdate();
+}
+
+function setIdSort(mode) {
+    idSortMode = ['id', 'changing', 'rate'].includes(mode) ? mode : 'id';
+    idSortSelect.value = idSortMode;
+    document.querySelectorAll('[data-sort]').forEach(b => b.setAttribute('aria-checked', String(b.dataset.sort === idSortMode)));
+    updateIdList();
+}
+
+// ── Demo data ─────────────────────────────────────────────────────────────────
+// The synthetic bench-drive log and DBC ship inside the app (src/demo/), so
+// File → Open Demo Data works offline in an installed build. They're loaded
+// on demand with a <script> tag, the same way the bundled chart library is
+// loaded, so nothing is fetched at startup.
+let demoLoading = null;
+function loadDemoScript() {
+    if (window.CANPG_DEMO) return Promise.resolve(window.CANPG_DEMO);
+    if (!demoLoading) demoLoading = new Promise((resolve, reject) => {
+        const el = document.createElement('script');
+        el.src = 'demo/demo-data.js';
+        el.onload = () => window.CANPG_DEMO ? resolve(window.CANPG_DEMO) : reject(new Error('demo data missing'));
+        el.onerror = () => { demoLoading = null; reject(new Error('could not load demo data')); };
+        document.head.appendChild(el);
+    });
+    return demoLoading;
+}
+
+async function openDemoData() {
+    try {
+        showMessage('Loading demo data…', 'info');
+        const demo = await loadDemoScript();
+        logInput.value = demo.log;
+        parseLog({ quiet: true });                      // parse first: it clears annotations
+        const r = applyDBC(parseDBC(demo.dbc));
+        updateIdList();
+        renderAnnotations();
+        renderHexDump();
+        showMessage(`Demo loaded: synthetic 90 s bench drive, ${canFrames.length.toLocaleString()} frames, ${r.applied} DBC signals. Try ID 1F5 → Graph → Decoded Signals.`, 'success', 8000);
+    } catch (err) {
+        showMessage(`Demo data: ${err.message}`, 'error');
+    }
+}
+
+// ── Help dialogs ─────────────────────────────────────────────────────────────
+let dialogReturnFocus = null;
+function openDialog(title, html) {
+    dialogReturnFocus = document.activeElement;
+    dialogTitle.textContent = title;
+    dialogBody.innerHTML = html;          // static, app-authored content only
+    dialogBackdrop.hidden = false;
+    document.getElementById('dialogClose').focus();
+}
+function closeDialog() {
+    if (dialogBackdrop.hidden) return;
+    dialogBackdrop.hidden = true;
+    dialogReturnFocus?.focus?.();
+}
+function showShortcutsDialog() {
+    const rows = [
+        ['Ctrl+O', 'Open a log file'], ['Ctrl+S', 'Save session'], ['Ctrl+Enter', 'Parse the log text'],
+        ['Ctrl+L', 'Show / hide the log input'], ['1 – 5', 'Switch tabs'], ['F', 'Focus the frame filter'],
+        ['C', 'Compact hex rows'], ['↑ / ↓', 'Step through frames (Hex Dump)'],
+        ['← / →', 'Inspect bytes of the current frame (Hex Dump)'], ['Esc', 'Close menus, dialogs, byte details'],
+        ['?', 'This list'], ['Alt+F … ', 'Menus: open with a click, then ↑ ↓ ← → and Enter']
+    ];
+    openDialog('Keyboard shortcuts', `<table>${rows.map(([k, d]) => `<tr><td>${k}</td><td>${d}</td></tr>`).join('')}</table>`);
+}
+function showFormatsDialog() {
+    openDialog('Supported formats', `
+        <table>
+        <tr><td>candump -L</td><td><code>(1720000000.123456) can0 123#AABB…</code>, 29-bit IDs, CAN FD (<code>##</code>); remote frames skipped</td></tr>
+        <tr><td>Vector .asc</td><td><code>0.010000 1  123  Rx  d 8 AA BB …</code>, extended IDs (<code>x</code>), <code>CANFD</code> lines; remote and error frames skipped</td></tr>
+        <tr><td>PCAN .trc</td><td>v1.0 to v2.1, including CAN FD; RTR, status and error lines skipped</td></tr>
+        <tr><td>bare</td><td><code>123#AABB…</code>; no timestamps, so rates are not shown</td></tr>
+        <tr><td>DBC</td><td>Intel and Motorola, signed, factor/offset, 29-bit IDs, simple multiplexing</td></tr>
+        </table>
+        <p style="margin-top:0.7rem">The .trc/.asc parsers are cross-checked against python-can and the DBC decoder against cantools.</p>`);
+}
+function showAboutDialog() {
+    openDialog('About', `
+        <p><strong>CAN Frame Playground</strong> v${APP_VERSION}</p>
+        <p>A passive CAN bus log analyzer: it reads logs and listens on an interface, and has no code path that transmits frames.</p>
+        <p>All processing is local. The app makes no network requests and has no telemetry.</p>
+        <p>MIT licensed. Source and audit reports: github.com/numbpill3d/can-playground</p>`);
+}
+
 // ── Graph Toolbar State ────────────────────────────────────────────────────────
 function updateGraphToolbarState() {
     const t = graphChartType.value;
@@ -239,11 +472,13 @@ function updateGraphToolbarState() {
     graphHideStatic.disabled = !valuesOnly;
     deltaModeLbl.classList.toggle('toolbar-option-disabled', !valuesOnly);
     hideStaticLbl.classList.toggle('toolbar-option-disabled', !valuesOnly);
+    graphStackSignals.disabled = t !== 'signals';
+    stackSignalsLbl.classList.toggle('toolbar-option-disabled', t !== 'signals');
     resetZoomBtn.style.display = chart ? '' : 'none';
 }
 
 // ── Parse ─────────────────────────────────────────────────────────────────────
-function parseLog() {
+function parseLog(opts = {}) {
     const input = logInput.value.trim();
     if (!input) { showMessage('Paste some CAN log data first', 'error'); return; }
     // a running capture would keep appending its frames to the new log
@@ -276,8 +511,12 @@ function parseLog() {
 
     updateIdList();
     updateFrameCount();
-    showMessage(`Parsed ${parsed} frames${errors ? ` (${errors} skipped)` : ''}`, 'success');
-    if (canGroups.size > 0) selectCanId(Array.from(canGroups.keys())[0]);
+    parseStats.textContent = `${parsed.toLocaleString()} frames · ${canGroups.size} IDs${errors ? ` · ${errors} lines skipped` : ''}`;
+    if (!opts.quiet) showMessage(`Parsed ${parsed.toLocaleString()} frames${errors ? ` (${errors} skipped)` : ''}`, errors && !parsed ? 'error' : 'success');
+    if (canGroups.size > 0) {
+        selectCanId(Array.from(canGroups.keys())[0]);
+        setLogPanel(false);      // give the views the room once there's data
+    }
 }
 
 // Header/comment lines of .asc and .trc files: skipped, not counted as errors.
@@ -485,8 +724,9 @@ function updateIdList() {
         return;
     }
     idList.innerHTML = '';
-    const sorted = Array.from(canGroups.keys()).sort((a, b) => parseInt(a, 16) - parseInt(b, 16));
-    for (const id of sorted) {
+    // Sorted only here (structural rebuilds), never on a live tick, so entries
+    // don't jump around under the cursor while frames stream in.
+    for (const id of sortedIds()) {
         const frames = canGroups.get(id);
         const div = document.createElement('div');
         div.className = id === selectedId ? 'id-item selected' : 'id-item';
@@ -498,6 +738,7 @@ function updateIdList() {
                 <span class="id-count">${frames.length} frames</span>
             </div>
             <div class="id-stats">${idStatsHtml(id)}</div>
+            <div class="id-activity" title="Message rate relative to the busiest ID"><div style="width:${activityPct(id)}%"></div></div>
             <div class="id-label-area" data-id="${id}">
                 <span class="id-label-text ${label ? '' : 'id-label-placeholder'}">${escapeHtml(label || 'double-click to label')}</span>
             </div>`;
@@ -512,13 +753,49 @@ function updateIdList() {
 }
 
 function idStatsHtml(id) {
-    const changing = (fieldAnalysisMap.get(id) || []).filter(f => f.isVariable).length;
+    const changing = changingBytes(id);
+    const hz = idRateHz(id);
     // earliest to latest (tracked per frame), not last minus first: logs can be out of order
     const a = analysisState.get(id);
     const dur = (a && a.n ? a.tmax - a.tmin : 0).toFixed(3);
-    return `<span>${dur}s</span>` + (changing
+    return `<span class="id-hz" title="Average rate over ${dur}s">${hz === null ? '— Hz' : formatHz(hz)}</span>` +
+        `<span class="id-dur">${dur}s</span>` + (changing
         ? `<span class="id-changing">${changing} changing</span>`
         : `<span class="id-static">static</span>`);
+}
+
+function changingBytes(id) {
+    return (fieldAnalysisMap.get(id) || []).filter(f => f.isVariable).length;
+}
+
+// Average message rate from the tracked time range: O(1) per ID. null when it
+// can't be known (one frame, zero span, or a format without timestamps).
+function idRateHz(id) {
+    const a = analysisState.get(id), g = canGroups.get(id);
+    if (!a || a.n < 2 || g?.[0]?.syntheticTime) return null;
+    const span = a.tmax - a.tmin;
+    return span > 0 ? (a.n - 1) / span : null;
+}
+function formatHz(hz) {
+    return hz >= 100 ? `${Math.round(hz)} Hz` : hz >= 10 ? `${hz.toFixed(1)} Hz` : `${hz.toFixed(2)} Hz`;
+}
+function activityPct(id) {
+    let max = 0;
+    for (const k of canGroups.keys()) { const r = idRateHz(k) ?? 0; if (r > max) max = r; }
+    const r = idRateHz(id);
+    if (r === null || max === 0) {   // no timing: fall back to frame-count share
+        let n = 0; for (const g of canGroups.values()) if (g.length > n) n = g.length;
+        return n ? Math.max(2, Math.round(canGroups.get(id).length / n * 100)) : 0;
+    }
+    return Math.max(2, Math.round(r / max * 100));
+}
+
+function sortedIds() {
+    const ids = Array.from(canGroups.keys());
+    const byId = (a, b) => parseInt(a, 16) - parseInt(b, 16);
+    if (idSortMode === 'changing') return ids.sort((a, b) => changingBytes(b) - changingBytes(a) || byId(a, b));
+    if (idSortMode === 'rate') return ids.sort((a, b) => (idRateHz(b) ?? canGroups.get(b).length) - (idRateHz(a) ?? canGroups.get(a).length) || byId(a, b));
+    return ids.sort(byId);
 }
 
 function filterIds() {
@@ -534,6 +811,7 @@ function setSelectedIdTitle(id) {
 }
 
 function selectCanId(id) {
+    if (id !== selectedId) clearBitmapSelection();
     selectedId = id;
     document.querySelectorAll('.id-item').forEach(el => el.classList.remove('selected'));
     document.querySelector(`.id-item[data-id="${id}"]`)?.classList.add('selected');
@@ -635,7 +913,7 @@ function renderHexDump() {
     // Preserve scroll position when only highlight/annotation changes, not ID/filter
     const renderKey = `${selectedId}::${frameFilterInput.value}`;
     const savedScrollTop = (vsScrollKey === renderKey) ? hexDumpContainer.scrollTop : 0;
-    if (vsScrollKey !== renderKey) hexFrameIdx = -1;    // keyboard cursor starts over on a new view
+    if (vsScrollKey !== renderKey) { hexFrameIdx = -1; hexByteIdx = -1; }   // keyboard cursor starts over on a new view
     vsScrollKey = renderKey;
 
     vs = { frames, allFrames, origIdxs, t0: minTimestamp(allFrames), maxLen, hlType, baseFrame, coverage };
@@ -743,6 +1021,12 @@ function buildRowHtml(frame, origIdx, frameIdx, t0, maxLen, hlType, baseFrame, c
             }
         }
 
+        if (frameIdx === hexFrameIdx && j === hexByteIdx) {
+            cellClass += ' kbd-cell';
+            // open the details below the cell when the row is in the upper half
+            if (frameIdx * VS_ROW_H - hexDumpContainer.scrollTop < hexDumpContainer.clientHeight / 2) cellClass += ' tt-below';
+        }
+
         const sigLabel = cov ? `<div class="tt-signal">Signal: ${escapeHtml(cov.map(c => c.name).join(', '))}</div>` : '';
         const tooltip = `
             <div class="tt-title">B${j} · frame ${origIdx}</div>
@@ -831,7 +1115,7 @@ function renderGraph() {
                 noSignalsMsg = 'No signals defined — add annotations first';
             }
             anns.forEach((ann, ai) => series.push({
-                label: multiId ? `${id} ${ann.name}` : ann.name,
+                label: (multiId ? `${id} ${ann.name}` : ann.name) + (ann.unit ? ` (${ann.unit})` : ''),
                 color: idColorBase + ai,
                 ys: frames.map(f => decodeSignalMux(ann, f.payload, anns))
             }));
@@ -879,6 +1163,28 @@ function renderGraph() {
 
     // x = real time offset per frame, so IDs with different rates line up when overlaid
 
+    // Decoded signals with very different ranges (rpm vs km/h) flatten each
+    // other on one axis: give each its own stacked panel and y-axis, sharing
+    // the x-axis (so zoom, pan and tooltips stay in sync).
+    const stacked = chartType === 'signals' && graphStackSignals.checked && datasets.length > 1;
+    const text = themeColor('--text-secondary') || '#a3a3a3';
+    const grid = themeColor('--border') || '#2b2b2e';
+    Chart.defaults.color = text;
+    Chart.defaults.borderColor = grid;
+    let yScales;
+    if (stacked) {
+        yScales = {};
+        // Chart.js lays a stack out bottom-up; reverse so the legend order reads top-down
+        datasets.forEach((d, i) => { d.yAxisID = `y${i}`; });
+        [...datasets].reverse().forEach(d => {
+            yScales[d.yAxisID] = {
+                type: 'linear', position: 'left', stack: 'signals', stackWeight: 1, offset: true,
+                grid: { color: grid }, ticks: { maxTicksLimit: 4, color: text },
+                title: { display: true, text: d.label, color: d.borderColor, font: { size: 10 } }
+            };
+        });
+    }
+
     if (chart) chart.destroy();
     const ctx = deltaChartEl.getContext('2d');
     chart = new Chart(ctx, {
@@ -922,14 +1228,25 @@ function renderGraph() {
                     }
                 }
             },
-            scales: {
+            scales: stacked ? {
                 x: {
                     type: 'linear',
                     bounds: 'data',
                     title: { display: true, text: 'Time offset (s)' },
+                    grid: { color: grid },
+                    ticks: { maxTicksLimit: 12, maxRotation: 0, callback: (v, i, ticks) => formatTimeTick(v, ticks) }
+                },
+                ...yScales
+            } : {
+                x: {
+                    type: 'linear',
+                    bounds: 'data',
+                    title: { display: true, text: 'Time offset (s)' },
+                    grid: { color: grid },
                     ticks: { maxTicksLimit: 12, maxRotation: 0, callback: (v, i, ticks) => formatTimeTick(v, ticks) }
                 },
                 y: {
+                    grid: { color: grid },
                     min: (chartType === 'rate' || isDelta || chartType === 'signals') ? undefined : 0,
                     max: (chartType === 'rate' || isDelta || chartType === 'signals') ? undefined : 255,
                     title: {
@@ -997,6 +1314,13 @@ function formatTimeTick(v, ticks) {
 }
 
 // ── Bit Map ───────────────────────────────────────────────────────────────────
+// Layout of the last bit-map render, used for hit-testing and selection.
+let bitmapLayout = null;
+// Rows selected by dragging. A row is one bit: row = byte*8 + (7 - bit), the
+// display order B0 bit 7 → 0, B1 bit 7 → 0, … (Motorola sawtooth order).
+let bitmapSel = null;            // { id, r0, r1 } (r0 = where the drag started)
+let bitmapDragging = false;
+
 function renderBitMap() {
     if (!selectedId || !canGroups.has(selectedId)) return;
 
@@ -1011,21 +1335,35 @@ function renderBitMap() {
     const subsample    = frames.length > 1000 ? Math.ceil(frames.length / 1000) : 1;
     const displayFrames = frames.filter((_, i) => i % subsample === 0);
 
-    const BIT_H    = 5;   // px per bit row
+    const BIT_H    = 7;   // px per bit row (tall enough to drag-select)
     const BYTE_GAP = 6;   // px gap between byte groups
     const LEFT     = 52;  // left margin for labels
     const TOP      = 22;
     const FW       = displayFrames.length > 600 ? 1 : displayFrames.length > 200 ? 2 : 3;
+    const BYTE_H   = 8 * BIT_H + BYTE_GAP;
 
     canvas.width  = LEFT + displayFrames.length * FW + 16;
-    canvas.height = TOP  + maxBytes * (8 * BIT_H + BYTE_GAP) + 16;
+    canvas.height = TOP  + maxBytes * BYTE_H + 16;
+    bitmapLayout = { BIT_H, BYTE_GAP, LEFT, TOP, FW, BYTE_H, maxBytes, subsample, displayFrames };
+
+    const C = {
+        bg: themeColor('--bg-primary') || '#050505',
+        s0: themeColor('--bit-static0') || '#0d0d0e',
+        s1: themeColor('--bit-static1') || '#3a2326',
+        off: themeColor('--bit-off') || '#08080a',
+        miss: themeColor('--bit-missing') || '#1a1a1c',
+        sep: themeColor('--bit-sep') || '#2a2a2d',
+        label: themeColor('--bit-label') || '#9a9a9a',
+        num: themeColor('--bit-num') || '#55555a',
+        accent: themeColor('--accent') || '#e0141e'
+    };
 
     // Background
-    ctx.fillStyle = darkMode ? '#1a1a1a' : '#f5f5f5';
+    ctx.fillStyle = C.bg;
     ctx.fillRect(0, 0, canvas.width, canvas.height);
 
     // Header
-    ctx.fillStyle = '#777';
+    ctx.fillStyle = C.label;
     ctx.font = '10px monospace';
     ctx.fillText(`${frames.length} frames${subsample > 1 ? ` · 1:${subsample} subsampled` : ''}`, LEFT, 14);
 
@@ -1042,27 +1380,27 @@ function renderBitMap() {
             bitStats.push({ toggle: !!(has0 && has1), staticVal: has1 ? 1 : 0 });
         }
     }
+    bitmapLayout.bitStats = bitStats;
 
     const toggleCount = bitStats.filter(b => b.toggle).length;
     bitmapInfo.textContent = `${toggleCount} / ${bitStats.length} bits toggling`;
 
     for (let b = 0; b < maxBytes; b++) {
-        const baseY = TOP + b * (8 * BIT_H + BYTE_GAP);
+        const baseY = TOP + b * BYTE_H;
         const [r, g, bc] = getColorTuple(b);
 
         // Byte label
-        ctx.fillStyle = darkMode ? '#aaa' : '#555';
+        ctx.fillStyle = C.label;
         ctx.font = 'bold 10px monospace';
-        ctx.fillText(`B${b}`, 2, baseY + 4 * BIT_H);
+        ctx.fillText(`B${b}`, 2, baseY + 4 * BIT_H + 3);
 
         for (let bi = 0; bi < 8; bi++) {
             const bit   = 7 - bi;
             const bitY  = baseY + bi * BIT_H;
-            const gBit  = b * 8 + bi;
-            const stat  = bitStats[gBit];
+            const stat  = bitStats[b * 8 + bi];
 
             // Bit number label
-            ctx.fillStyle = darkMode ? '#4a4a4a' : '#b0b0b0';
+            ctx.fillStyle = C.num;
             ctx.font = '8px monospace';
             ctx.fillText(`${bit}`, LEFT - 14, bitY + BIT_H - 1);
 
@@ -1071,19 +1409,11 @@ function renderBitMap() {
                 const x = LEFT + fi * FW;
 
                 if (b >= frame.payload.length) {
-                    ctx.fillStyle = darkMode ? '#222' : '#ddd';
+                    ctx.fillStyle = C.miss;
                 } else {
                     const bitVal = (frame.payload[b] >> bit) & 1;
-                    if (!stat.toggle) {
-                        // Static bit
-                        ctx.fillStyle = bitVal
-                            ? (darkMode ? '#2a3d4f' : '#aac8e0')
-                            : (darkMode ? '#1c1c1c' : '#e8e8e8');
-                    } else {
-                        ctx.fillStyle = bitVal
-                            ? `rgba(${r},${g},${bc},0.9)`
-                            : (darkMode ? '#1a1a1a' : '#f0f0f0');
-                    }
+                    if (!stat.toggle) ctx.fillStyle = bitVal ? C.s1 : C.s0;
+                    else ctx.fillStyle = bitVal ? `rgba(${r},${g},${bc},0.95)` : C.off;
                 }
                 ctx.fillRect(x, bitY, FW, BIT_H - 1);
             }
@@ -1091,57 +1421,147 @@ function renderBitMap() {
 
         // Separator between bytes
         if (b < maxBytes - 1) {
-            ctx.fillStyle = darkMode ? '#2e2e2e' : '#d0d0d0';
-            ctx.fillRect(LEFT, baseY + 8 * BIT_H, displayFrames.length * FW, 2);
+            ctx.fillStyle = C.sep;
+            ctx.fillRect(LEFT, baseY + 8 * BIT_H + 2, displayFrames.length * FW, 2);
         }
     }
 
-    // Hover tooltip — styled overlay, not canvas.title
+    // Selected rows
+    if (bitmapSel && bitmapSel.id === selectedId) {
+        const [a, z] = [Math.min(bitmapSel.r0, bitmapSel.r1), Math.max(bitmapSel.r0, bitmapSel.r1)];
+        const rowY = row => TOP + (row >> 3) * BYTE_H + (row & 7) * BIT_H;
+        const y0 = rowY(a), y1 = rowY(z) + BIT_H - 1, w = displayFrames.length * FW;
+        ctx.fillStyle = 'rgba(224,20,30,0.22)';
+        ctx.fillRect(LEFT - 16, y0 - 1, w + 18, y1 - y0 + 2);
+        ctx.strokeStyle = C.accent;
+        ctx.lineWidth = 1.5;
+        ctx.strokeRect(LEFT - 16.5, y0 - 1.5, w + 19, y1 - y0 + 3);
+    }
+
+    // Hover tooltip: styled overlay, not canvas.title
     canvas.onmousemove = e => {
-        const rect   = canvas.getBoundingClientRect();
-        const scaleX = canvas.width  / rect.width;
-        const scaleY = canvas.height / rect.height;
-        const cx = (e.clientX - rect.left) * scaleX;
-        const cy = (e.clientY - rect.top)  * scaleY;
+        if (bitmapDragging) { bitmapTooltipEl.style.display = 'none'; return; }
+        const hit = bitmapHit(e);
+        if (!hit || hit.fi < 0 || hit.fi >= displayFrames.length) { bitmapTooltipEl.style.display = 'none'; return; }
+        const { b, bi, fi } = hit, bit = 7 - bi;
+        const frame   = displayFrames[fi];
+        const realIdx = fi * subsample;
+        const bitVal  = b < frame.payload.length ? (frame.payload[b] >> bit) & 1 : '?';
+        const stat    = bitStats[b * 8 + bi];
+        const byteHex = b < frame.payload.length
+            ? '0x' + frame.payload[b].toString(16).toUpperCase().padStart(2,'0')
+            : '--';
 
-        if (cx < LEFT) { bitmapTooltipEl.style.display = 'none'; return; }
+        bitmapTooltipEl.innerHTML =
+            `<div class="btt-row"><span class="btt-lbl">Frame</span><span>${realIdx}</span></div>` +
+            `<div class="btt-row"><span class="btt-lbl">Byte</span><span>B${b} (${byteHex})</span></div>` +
+            `<div class="btt-row"><span class="btt-lbl">Bit</span><span>${bit} (pos ${b * 8 + bit})</span></div>` +
+            `<div class="btt-row"><span class="btt-lbl">Value</span><span>${bitVal}</span></div>` +
+            `<div class="btt-status ${stat.toggle ? 'btt-toggle' : 'btt-static'}">${stat.toggle ? 'toggling' : ('static ' + stat.staticVal)}</div>`;
 
-        const fi        = Math.floor((cx - LEFT) / FW);
-        const byteFloat = (cy - TOP) / (8 * BIT_H + BYTE_GAP);
-        const b         = Math.floor(byteFloat);
-        const biFloat   = (byteFloat - b) * (8 * BIT_H + BYTE_GAP) / BIT_H;
-        const bi        = Math.floor(biFloat);
-        const bit       = 7 - bi;
-
-        if (fi >= 0 && fi < displayFrames.length && b >= 0 && b < maxBytes && bit >= 0 && bit <= 7) {
-            const frame   = displayFrames[fi];
-            const realIdx = fi * subsample;
-            const bitVal  = b < frame.payload.length ? (frame.payload[b] >> bit) & 1 : '?';
-            const stat    = bitStats[b * 8 + bi];
-            const byteHex = b < frame.payload.length
-                ? '0x' + frame.payload[b].toString(16).toUpperCase().padStart(2,'0')
-                : '--';
-
-            bitmapTooltipEl.innerHTML =
-                `<div class="btt-row"><span class="btt-lbl">Frame</span><span>${realIdx}</span></div>` +
-                `<div class="btt-row"><span class="btt-lbl">Byte</span><span>B${b} (${byteHex})</span></div>` +
-                `<div class="btt-row"><span class="btt-lbl">Bit</span><span>${bit}</span></div>` +
-                `<div class="btt-row"><span class="btt-lbl">Value</span><span>${bitVal}</span></div>` +
-                `<div class="btt-status ${stat.toggle ? 'btt-toggle' : 'btt-static'}">${stat.toggle ? 'toggling' : ('static ' + stat.staticVal)}</div>`;
-
-            // Position near cursor, clamp to viewport
-            let tx = e.clientX + 14, ty = e.clientY + 14;
-            bitmapTooltipEl.style.display = 'block';
-            const tw = bitmapTooltipEl.offsetWidth, th = bitmapTooltipEl.offsetHeight;
-            if (tx + tw > window.innerWidth  - 4) tx = e.clientX - tw - 8;
-            if (ty + th > window.innerHeight - 4) ty = e.clientY - th - 8;
-            bitmapTooltipEl.style.left = tx + 'px';
-            bitmapTooltipEl.style.top  = ty + 'px';
-        } else {
-            bitmapTooltipEl.style.display = 'none';
-        }
+        // Position near cursor, clamp to viewport
+        let tx = e.clientX + 14, ty = e.clientY + 14;
+        bitmapTooltipEl.style.display = 'block';
+        const tw = bitmapTooltipEl.offsetWidth, th = bitmapTooltipEl.offsetHeight;
+        if (tx + tw > window.innerWidth  - 4) tx = e.clientX - tw - 8;
+        if (ty + th > window.innerHeight - 4) ty = e.clientY - th - 8;
+        bitmapTooltipEl.style.left = tx + 'px';
+        bitmapTooltipEl.style.top  = ty + 'px';
     };
     canvas.onmouseleave = () => { bitmapTooltipEl.style.display = 'none'; };
+}
+
+// Canvas coordinates → { b, bi, fi, row } (row clamped into the bit area), or
+// null left of the bit area. Rows in the gap between bytes snap to the nearest bit.
+function bitmapHit(e) {
+    if (!bitmapLayout) return null;
+    const { BIT_H, LEFT, TOP, FW, BYTE_H, maxBytes } = bitmapLayout;
+    const rect = bitMapCanvas.getBoundingClientRect();
+    const cx = (e.clientX - rect.left) * (bitMapCanvas.width / rect.width);
+    const cy = (e.clientY - rect.top) * (bitMapCanvas.height / rect.height);
+    if (cx < LEFT - 16) return null;
+    let b = Math.floor((cy - TOP) / BYTE_H);
+    b = Math.max(0, Math.min(maxBytes - 1, b));
+    let bi = Math.floor((cy - TOP - b * BYTE_H) / BIT_H);
+    bi = Math.max(0, Math.min(7, bi));
+    return { b, bi, row: b * 8 + bi, fi: Math.floor((cx - LEFT) / FW) };
+}
+
+// Selected display rows → signal definitions using DBC start-bit semantics.
+// Motorola: the display order *is* Motorola order, so any contiguous run of
+// rows is a valid signal (start = MSB = top row). Intel: only valid if the
+// same bits are contiguous in Intel order (LSB = lowest bit position).
+function bitSelectionSignals(r0, r1) {
+    const a = Math.min(r0, r1), z = Math.max(r0, r1);
+    const positions = [];
+    for (let row = a; row <= z; row++) positions.push((row >> 3) * 8 + (7 - (row & 7)));
+    const length = positions.length;
+    const motorola = { startBit: positions[0], length, byteOrder: 'motorola' };
+    let lo = Infinity; for (const p of positions) if (p < lo) lo = p;
+    const intelCand = { startBit: lo, length, byteOrder: 'intel' };
+    const want = new Set(positions);
+    const intel = signalBitPositions(intelCand).every(p => want.has(p)) ? intelCand : null;
+    return { positions, motorola, intel };
+}
+
+function setupBitmapSelection() {
+    const onMove = e => {
+        if (!bitmapDragging || !bitmapSel) return;
+        const hit = bitmapHit(e);
+        if (hit && hit.row !== bitmapSel.r1) { bitmapSel.r1 = hit.row; requestAnimationFrame(renderBitMap); }
+    };
+    const onUp = () => {
+        if (!bitmapDragging) return;
+        bitmapDragging = false;
+        document.removeEventListener('mousemove', onMove);
+        document.removeEventListener('mouseup', onUp);
+        showBitmapSelection();
+    };
+    bitMapCanvas.addEventListener('mousedown', e => {
+        if (e.button !== 0 || !selectedId) return;
+        const hit = bitmapHit(e);
+        if (!hit) return;
+        e.preventDefault();
+        bitmapDragging = true;
+        bitmapSel = { id: selectedId, r0: hit.row, r1: hit.row };
+        renderBitMap();
+        document.addEventListener('mousemove', onMove);
+        document.addEventListener('mouseup', onUp);
+    });
+    bitmapMakeMotorola.addEventListener('click', () => createSignalFromSelection('motorola'));
+    bitmapMakeIntel.addEventListener('click', () => createSignalFromSelection('intel'));
+    document.getElementById('bitmapSelectionClear').addEventListener('click', () => { clearBitmapSelection(); renderBitMap(); });
+}
+
+function showBitmapSelection() {
+    if (!bitmapSel) return;
+    const { motorola, intel, positions } = bitSelectionSignals(bitmapSel.r0, bitmapSel.r1);
+    const top = positions[0], bottom = positions[positions.length - 1];
+    bitmapSelectionText.textContent =
+        `${positions.length} bit${positions.length > 1 ? 's' : ''}: B${top >> 3} bit ${top & 7} → B${bottom >> 3} bit ${bottom & 7}`;
+    bitmapMakeMotorola.textContent = `Motorola signal (start ${motorola.startBit}, ${motorola.length} bits)`;
+    bitmapMakeIntel.disabled = !intel;
+    bitmapMakeIntel.textContent = intel ? `Intel signal (start ${intel.startBit}, ${intel.length} bits)` : 'Intel: not contiguous';
+    bitmapMakeIntel.title = intel ? '' : 'These bits are contiguous in Motorola order but not in Intel order. Select whole bytes, or bits within one byte, for an Intel signal.';
+    bitmapSelectionEl.hidden = false;
+}
+
+function clearBitmapSelection() {
+    bitmapSel = null;
+    if (bitmapSelectionEl) bitmapSelectionEl.hidden = true;
+}
+
+function createSignalFromSelection(order) {
+    if (!bitmapSel) return;
+    const sig = bitSelectionSignals(bitmapSel.r0, bitmapSel.r1)[order];
+    if (!sig) return;
+    document.getElementById('signalStart').value = sig.startBit;
+    document.getElementById('signalLength').value = sig.length;
+    document.getElementById('signalByteOrder').value = sig.byteOrder;
+    switchToTab('annotations');
+    const name = document.getElementById('signalName');
+    name.focus();
+    showMessage(`Signal form filled: ${order === 'intel' ? 'Intel' : 'Motorola'}, start bit ${sig.startBit}, ${sig.length} bits. Name it and click Add Signal.`, 'info', 6000);
 }
 
 // ── Stats ─────────────────────────────────────────────────────────────────────
@@ -1540,6 +1960,9 @@ function clearAll() {
     annotationList.innerHTML = '<p class="empty-message">No annotations for selected ID</p>';
     statsContainer.innerHTML = '<p class="empty-message">Select a CAN ID to view statistics</p>';
     graphInfo.textContent = ''; filterCount.textContent = ''; frameFilterInput.value = '';
+    parseStats.textContent = 'Paste, drop or open a log';
+    hexByteIdx = -1; clearBitmapSelection();
+    setLogPanel(true);
     if (chart) { chart.destroy(); chart = null; }
     const bCtx = bitMapCanvas.getContext('2d');
     bCtx.clearRect(0, 0, bitMapCanvas.width, bitMapCanvas.height);
@@ -1558,12 +1981,25 @@ function exportAnnotations() {
 function toggleDarkMode() {
     darkMode = !darkMode;
     document.body.setAttribute('data-theme', darkMode ? 'dark' : 'light');
-    darkModeToggle.textContent = darkMode ? 'Light Mode' : 'Dark Mode';
-    if (document.querySelector('.tab-btn.active')?.dataset.tab === 'bitmap') renderBitMap();
+    darkModeToggle.firstChild.textContent = darkMode ? 'Light Theme' : 'Dark Theme';
+    // canvases don't follow CSS: redraw the graph and bit map in the new colours
+    const tab = document.querySelector('.tab-btn.active')?.dataset.tab;
+    if (tab === 'bitmap') renderBitMap();
+    if (tab === 'graph' && chart) renderGraph();
+    else if (chart) { chart.destroy(); chart = null; }   // rebuilt with new colours on next visit
+}
+
+// Theme colours for canvas drawing, read from the CSS variables.
+function themeColor(name) {
+    return getComputedStyle(document.body).getPropertyValue(name).trim();
+}
+
+function switchToTab(tabId) {
+    document.querySelector(`.tab-btn[data-tab="${tabId}"]`)?.click();
 }
 
 function switchTab(e) {
-    const tabId = e.target.dataset.tab;
+    const tabId = e.currentTarget?.dataset?.tab ?? e.target.dataset.tab;
 
     // Close compare panel when leaving graph tab
     if (tabId !== 'graph' && idOverlayPanel.style.display !== 'none') {
@@ -1571,8 +2007,11 @@ function switchTab(e) {
         compareIdsBtn.textContent = 'Compare IDs ▾';
     }
 
-    document.querySelectorAll('.tab-btn').forEach(b => b.classList.remove('active'));
-    e.target.classList.add('active');
+    document.querySelectorAll('.tab-btn').forEach(b => {
+        const on = b.dataset.tab === tabId;
+        b.classList.toggle('active', on);
+        b.setAttribute('aria-selected', String(on));
+    });
     document.querySelectorAll('.tab-content').forEach(c => c.classList.remove('active'));
     document.getElementById(`${tabId}Tab`).classList.add('active');
 
@@ -1600,12 +2039,30 @@ function updateFrameCount() {
     frameCount.textContent = `Frames: ${canFrames.length} | IDs: ${canGroups.size}`;
 }
 
+// Footer status line plus a toast. Success/info toasts fade after `ms`;
+// errors stay until dismissed so they can't be missed. At most 4 toasts.
+const TOAST_MAX = 4;
 function showMessage(msg, type = 'info', ms = 3000) {
     statusMessage.textContent = msg;
     statusMessage.className = `status-${type}`;
     setTimeout(() => {
         if (statusMessage.textContent === msg) { statusMessage.textContent = 'Ready'; statusMessage.className = ''; }
-    }, ms);
+    }, Math.max(ms, 3000));
+    if (!toastStack || typeof document.createElement !== 'function') return;
+    // a progress message ("Loading…") is replaced by whatever follows it
+    toastStack.querySelectorAll?.('.toast[data-transient]').forEach(t => t.remove());
+    const t = document.createElement('div');
+    t.className = `toast toast-${type}`;
+    t.setAttribute('role', type === 'error' ? 'alert' : 'status');
+    if (/…$/.test(msg)) t.dataset.transient = '1';
+    const icon = { success: '✔', error: '✖', info: 'ℹ' }[type] || 'ℹ';
+    t.innerHTML = `<span class="toast-icon" aria-hidden="true">${icon}</span><span class="toast-msg"></span>` +
+        `<button class="toast-close" aria-label="Dismiss">✕</button>`;
+    t.querySelector('.toast-msg').textContent = msg;
+    t.querySelector('.toast-close').addEventListener('click', () => t.remove());
+    toastStack.appendChild(t);
+    while (toastStack.children.length > TOAST_MAX) toastStack.firstElementChild.remove();
+    if (type !== 'error') setTimeout(() => t.remove(), ms);
 }
 
 // ── File Open ─────────────────────────────────────────────────────────────────
@@ -1784,26 +2241,37 @@ function startLabelEdit(area, id) {
 function handleKeyNav(e) {
     const tag = document.activeElement?.tagName;
     const focused = tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT';
+    const mod = e.ctrlKey || e.metaKey;
 
-    // Tab switching: 1–5 (not when focused on inputs)
-    if (!focused && e.key >= '1' && e.key <= '5' && !e.ctrlKey && !e.altKey && !e.metaKey) {
-        const idx = parseInt(e.key) - 1;
+    // Global shortcuts (work from any field)
+    if (mod && !e.altKey && !e.shiftKey) {
+        const k = e.key.toLowerCase();
+        if (k === 'o') { e.preventDefault(); logFileInput.click(); return; }
+        if (k === 's') { e.preventDefault(); saveSession(); return; }
+        if (k === 'l') { e.preventDefault(); setLogPanel(inputSection.classList.contains('collapsed')); return; }
+    }
+    if (e.key === 'Escape') {
+        if (!dialogBackdrop.hidden) { closeDialog(); return; }
+        if (hexByteIdx >= 0) { hexByteIdx = -1; vsUpdate(); return; }
+    }
+    if (!dialogBackdrop.hidden || focused || mod || e.altKey) return;
+
+    // Tab switching: 1–5
+    if (e.key >= '1' && e.key <= '5') {
         const tabs = document.querySelectorAll('.tab-btn');
-        if (tabs[idx]) { tabs[idx].click(); e.preventDefault(); }
+        const t = tabs[parseInt(e.key) - 1];
+        if (t) { t.click(); e.preventDefault(); }
         return;
     }
+    if (e.key === 'f') { e.preventDefault(); switchToTab('hex'); frameFilterInput.focus(); return; }
+    if (e.key === 'c') { e.preventDefault(); setCompactHex(!document.body.classList.contains('hex-compact')); return; }
+    if (e.key === '?') { e.preventDefault(); showShortcutsDialog(); return; }
 
-    // f to focus frame filter
-    if (!focused && e.key === 'f' && !e.ctrlKey) {
-        frameFilterInput.focus();
-        e.preventDefault();
-        return;
-    }
-
-    // Arrow keys to navigate frames in hex tab
     const activeTab = document.querySelector('.tab-btn.active')?.dataset.tab;
-    if (!focused && activeTab === 'hex' && (e.key === 'ArrowDown' || e.key === 'ArrowUp')) {
-        if (!vs || !vs.frames.length) return;
+    if (activeTab !== 'hex' || !vs || !vs.frames.length) return;
+
+    // ↑/↓: step frames
+    if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
         e.preventDefault();
         const total = vs.frames.length;
         // after mouse scrolling, continue from the top visible row
@@ -1817,6 +2285,21 @@ function handleKeyNav(e) {
         if (hexFrameIdx < firstVisible) hexDumpContainer.scrollTop = hexFrameIdx * VS_ROW_H;
         else if (hexFrameIdx >= firstVisible + visibleRows) hexDumpContainer.scrollTop = (hexFrameIdx - visibleRows + 1) * VS_ROW_H;
         vsUpdate();
+        return;
+    }
+    // ←/→: pick a byte of the current frame; its details stay open (the
+    // keyboard equivalent of hovering a cell)
+    if (e.key === 'ArrowRight' || e.key === 'ArrowLeft') {
+        e.preventDefault();
+        if (hexFrameIdx < 0 || hexFrameIdx >= vs.frames.length)
+            hexFrameIdx = Math.min(Math.floor(hexDumpContainer.scrollTop / VS_ROW_H), vs.frames.length - 1);
+        const n = vs.frames[hexFrameIdx].payload.length;
+        if (!n) return;
+        hexByteIdx = e.key === 'ArrowRight'
+            ? (hexByteIdx < 0 ? 0 : Math.min(hexByteIdx + 1, n - 1))
+            : (hexByteIdx < 0 ? n - 1 : Math.max(hexByteIdx - 1, 0));
+        vsUpdate();
+        hexDumpContainer.querySelector('.kbd-cell')?.scrollIntoView({ block: 'nearest', inline: 'nearest' });
     }
 }
 
@@ -1932,9 +2415,37 @@ async function stopCapture() {
 }
 
 function updateCaptureUI() {
-    captureBtn.textContent = captureRunning ? 'Stop Capture' : 'Start Capture';
+    captureBtn.textContent = captureRunning ? '■ Stop Capture' : '● Start Capture';
     captureBtn.classList.toggle('btn-capture-running', captureRunning);
     captureIfaceSelect.disabled = captureRunning;
+    if (captureMenuStartBtn?.firstChild) captureMenuStartBtn.firstChild.textContent = captureRunning ? 'Stop Capture' : 'Start Capture';
+    if (captureRunning) startCaptureTicker(); else stopCaptureTicker();
+}
+
+// REC indicator: interface, frames per second (from frames received over the
+// last tick), elapsed time and the number of frames captured. Started and
+// stopped from updateCaptureUI, which every start/stop/clear path calls.
+let captureTicker = null, captureT0 = 0, captureFrames = 0, captureLastFrames = 0, captureLastTick = 0, captureIface = '';
+function startCaptureTicker() {
+    if (captureTicker !== null) return;
+    captureT0 = captureLastTick = Date.now();
+    captureFrames = captureLastFrames = 0;
+    captureIface = captureIfaceSelect.value || 'any';
+    if (captureIndicator) captureIndicator.hidden = false;
+    const tick = () => {
+        const now = Date.now();
+        const fps = (captureFrames - captureLastFrames) / Math.max(0.001, (now - captureLastTick) / 1000);
+        captureLastFrames = captureFrames; captureLastTick = now;
+        const el = Math.floor((now - captureT0) / 1000);
+        const mmss = `${String(Math.floor(el / 60)).padStart(2, '0')}:${String(el % 60).padStart(2, '0')}`;
+        if (captureStatsEl) captureStatsEl.textContent = `${captureIface} · ${Math.round(fps).toLocaleString()} fps · ${mmss} · ${captureFrames.toLocaleString()} frames`;
+        captureTicker = setTimeout(tick, 500);
+    };
+    tick();
+}
+function stopCaptureTicker() {
+    if (captureTicker !== null) { clearTimeout(captureTicker); captureTicker = null; }
+    if (captureIndicator) captureIndicator.hidden = true;
 }
 
 let liveDirtyIds = new Set();
@@ -1942,6 +2453,7 @@ let liveLastGraph = 0;
 
 function appendLiveFrame(frame) {
     framesFromText = false;
+    captureFrames++;
     const isNewId = !canGroups.has(frame.id);
     addFrame(frame);
     liveDirtyIds.add(frame.id);
@@ -1985,4 +2497,9 @@ function patchIdListCounts(ids) {
         item.querySelector('.id-count').textContent = `${canGroups.get(id).length} frames`;
         item.querySelector('.id-stats').innerHTML = idStatsHtml(id);
     }
+    // rates are relative to the busiest ID, so every bar can move
+    idList.querySelectorAll('.id-item').forEach(item => {
+        const bar = item.querySelector('.id-activity > div');
+        if (bar && canGroups.has(item.dataset.id)) bar.style.width = activityPct(item.dataset.id) + '%';
+    });
 }

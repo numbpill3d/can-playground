@@ -1,5 +1,28 @@
 # Changelog
 
+## v0.2.2 (2026-12-06)
+
+### Added
+- **Menu bar** (File, Edit, View, Capture, Tools, Help) replacing the row of header buttons; keyboard-operable.
+- **File → Open Demo Data**: the synthetic bench drive and its DBC are bundled in the app and load in one step, offline.
+- **Bit Map drag-to-define**: drag across bit rows to get the DBC start bit and length (Motorola, and Intel when valid) and fill in the signal form.
+- **Separate panels** for decoded signals: each signal gets its own y-axis on a shared time axis.
+- **Live capture indicator**: REC dot with interface, frames per second, elapsed time and frame count.
+- **Sidebar**: message rate (Hz) and activity bar per ID; sort by ID, most changing bytes, or rate.
+- **Compact hex rows** (`c`), and `←`/`→` to show a byte's details from the keyboard.
+- Toast notifications; errors stay until dismissed.
+- The log input folds into a rail after parsing (`Ctrl+L` toggles); files can be dropped anywhere on the window.
+- Shortcuts `Ctrl+O`, `Ctrl+S`, `Ctrl+L`, `c`, `?`; Help → Keyboard Shortcuts, Supported Formats, About.
+
+### Changed
+- Black-and-red theme (true-black dark theme by default; the light theme keeps a red accent).
+- "Delta Graph" is now "Graph". Tabs carry ARIA tab roles.
+- Switching theme redraws the graph and bit map in the new colors (the graph kept the old ones).
+
+### Fixed
+- Hex Dump rows were ~46 px tall while the virtual scroller assumed 38 px, so on long logs scrolling and arrow-key navigation drifted from the frame shown. Rows are now exactly 38 px (22 px compact).
+- Tooltip text was unreadable in the light theme.
+
 ## v0.2.1 (2026-12-05)
 
 Second audit pass; details in [`docs/AUDIT-2026-12.md`](docs/AUDIT-2026-12.md#second-pass-after-v020) (#48–63).
